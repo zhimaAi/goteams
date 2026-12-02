@@ -131,6 +131,21 @@ We welcome you to contact us for help, or to share suggestions that help us impr
 
 ---
 
+- 2026.12.02
+  - Improved project import templates
+  - Link customer chat history to tickets
+  - Improved SLA filtering
+  - Automation rules can create and link sub-requirements
+  - Customers can leave messages on tickets
+  - In-app notifications for customer satisfaction
+- 2026.11.27
+  - Early warning notifications
+  - Automatic ticket assignment
+  - Project reports
+  - Ticket SLAs
+  - Customer satisfaction ratings
+  - Notification Center categories
+  - Custom fields
 - 2026.9.08
   - Automation rules support cross-project copy
 - 2026.9.07
