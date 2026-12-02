@@ -1,3 +1,4 @@
+import { normalizeDetailTab } from "@/utils/notificationTarget";
 import { buildIssueProcessingRecords } from "@/utils/issueProcessingRecords";
 import {
   computed,
@@ -52,6 +53,7 @@ import {
   listRequirementCategories,
   listRequirementHistories,
   listRequirements,
+  linkRequirementChildren,
   getWorkItemDisplaySettings,
   getWorkspaceMetadata,
   recordRequirementVisit,
@@ -424,6 +426,8 @@ export function useWorkItemDetail(props, emit) {
   const historyLoaded = ref(false);
   let historyRequestSequence = 0;
   const childRequirements = ref([]);
+  const linkChildPickerOpen = ref(false);
+  const linkChildSaving = ref(false);
   const relatedDefects = ref([]);
   const finalStatusIds = ref({ requirement: [], defect: [] });
   const attachments = ref([]);
@@ -526,6 +530,13 @@ export function useWorkItemDetail(props, emit) {
     if (!props.canEditByType || !detail.value) return props.canEdit;
     return Boolean(props.canEditByType[detail.value.type]);
   });
+  const canLinkChildRequirement = computed(
+    () =>
+      !loading.value &&
+      canEdit.value &&
+      detail.value?.type === "requirement" &&
+      workspaceMetadata.value?.workspace?.workspace_type === "software",
+  );
   const selectedIteration = computed(() =>
     versions.value.find(
       (item) => Number(item.id) === Number(detail.value?.version_id),
@@ -1186,16 +1197,35 @@ export function useWorkItemDetail(props, emit) {
     return item;
   }
 
+  const detailRelationPageSize = 100;
+  let detailRelationRequest = 0;
+  async function loadDetailRelations(context, newlyLinked = []) {
+    const request = ++detailRelationRequest;
+    const result = await listRequirements(context.wsId, {
+      page: 1,
+      size: detailRelationPageSize,
+      parent_id: context.id,
+    });
+    if (!context.isCurrent() || request !== detailRelationRequest) return;
+    const relations = result?.list || [];
+    const children = relations.filter((item) => item.type === "requirement");
+    // Older requirements can fall outside the first page after linking.
+    if (result?.total > detailRelationPageSize) {
+      const visibleIds = new Set(children.map((item) => Number(item.id)));
+      children.unshift(
+        ...newlyLinked.filter((item) => !visibleIds.has(Number(item.id))),
+      );
+    }
+    childRequirements.value = children;
+    relatedDefects.value = relations.filter((item) => item.type === "defect");
+  }
+
   async function loadDetail(context) {
     if (!(await loadCurrentDetail(context)) || !context.isCurrent()) return;
     // 深链入口（列表时效单元格 / SLA 通知）要求定位到指定页签；常规入口回落「描述」。
-    detailTab.value = props.initialTab || "desc";
-    const [relations, fileList, categories] = await Promise.all([
-      listRequirements(context.wsId, {
-        page: 1,
-        size: 100,
-        parent_id: context.id,
-      }).then((result) => result?.list || []),
+    detailTab.value = normalizeDetailTab(props.initialTab);
+    const [, fileList, categories] = await Promise.all([
+      loadDetailRelations(context),
       listRequirementAttachments(context.wsId, context.id),
       detail.value.type === "requirement"
         ? listRequirementCategories(context.wsId)
@@ -1204,10 +1234,6 @@ export function useWorkItemDetail(props, emit) {
         : null,
     ]);
     if (!context.isCurrent()) return;
-    childRequirements.value = relations.filter(
-      (item) => item.type === "requirement",
-    );
-    relatedDefects.value = relations.filter((item) => item.type === "defect");
     setAttachments(fileList);
     requirementCategories.value = categories;
   }
@@ -1249,6 +1275,8 @@ export function useWorkItemDetail(props, emit) {
       detailLoadSequence += 1;
       const context = detailLoadContext();
       savingTitle.value = false;
+      linkChildPickerOpen.value = false;
+      linkChildSaving.value = false;
       onCleanup(() => {
         detailLoadSequence += 1;
       });
@@ -1274,7 +1302,7 @@ export function useWorkItemDetail(props, emit) {
       transitionOpen.value = false;
       workspacePermissions.value = [];
       requirementCategories.value = null;
-      detailTab.value = props.initialTab || "desc";
+      detailTab.value = normalizeDetailTab(props.initialTab);
       resetHistories();
       imageFileIds.value = [];
       if (!open || !wsId || !id) {
@@ -1501,6 +1529,49 @@ export function useWorkItemDetail(props, emit) {
       editingParent.value = false;
     }
   }
+  async function linkChildRequirements(items) {
+    if (
+      !items.length ||
+      linkChildSaving.value ||
+      !canLinkChildRequirement.value
+    )
+      return false;
+    const context = detailLoadContext();
+    if (!context.isCurrent()) return false;
+    linkChildSaving.value = true;
+    try {
+      const parentId = Number(context.id);
+      await linkRequirementChildren(
+        context.wsId,
+        parentId,
+        items.map((item) => Number(item.id)),
+      );
+      emit("updated", {
+        action: "refresh",
+        id: context.id,
+        workspaceId: Number(context.wsId),
+      });
+      if (context.isCurrent()) {
+        const linked = items.map((item) => ({ ...item, parent_id: parentId }));
+        const visibleIds = new Set(
+          childRequirements.value.map((item) => Number(item.id)),
+        );
+        childRequirements.value = [
+          ...linked.filter((item) => !visibleIds.has(Number(item.id))),
+          ...childRequirements.value,
+        ];
+        void loadDetailRelations(context, linked).catch(() => {
+          // The save succeeded. Keep the confirmed rows if refreshing fails.
+        });
+      }
+      return true;
+    } catch {
+      // The request interceptor reports failures. Preserve the pending selection.
+      return false;
+    } finally {
+      if (context.isCurrent()) linkChildSaving.value = false;
+    }
+  }
   let titleSave = null;
   function saveTitle() {
     if (titleSave?.context.isCurrent()) return titleSave.promise;
@@ -1725,6 +1796,10 @@ export function useWorkItemDetail(props, emit) {
     historyLoading,
     historyLoaded,
     childRequirements,
+    canLinkChildRequirement,
+    linkChildPickerOpen,
+    linkChildSaving,
+    linkChildRequirements,
     relatedDefects,
     attachments,
     members,

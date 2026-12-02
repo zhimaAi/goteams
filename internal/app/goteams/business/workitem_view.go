@@ -833,6 +833,8 @@ type viewFilterBuilder struct {
 	customFields                map[int]CustomFieldModel
 	enterpriseRoleMembersLoaded bool
 	enterpriseRoleMemberIds     []int
+	slaEvaluatedAt              int64
+	slaRunningIds               map[string][]int64
 }
 
 // buildViewFilterCondition parses stored filters JSON and returns (sql, args).

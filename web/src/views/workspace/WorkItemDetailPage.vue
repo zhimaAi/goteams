@@ -3,6 +3,8 @@
     <RequirementDetailDrawer
       :open="true"
       :initial-tab="String(route.query.detailTab || '')"
+      :initial-feedback-tab="String(route.query.feedbackTab || '')"
+      :navigation-token="route.query.notification === '1' ? 1 : 0"
       :ws-id="wsId"
       :requirement-id="workItemId"
       mode="page"
@@ -26,6 +28,7 @@
 
 <script setup>
 import { computed, ref } from "vue";
+import { withoutNotificationTarget } from "@/utils/notificationTarget";
 import { useRoute, useRouter } from "vue-router";
 import RequirementDetailDrawer from "@/components/common/RequirementDetailDrawer.vue";
 import { useAuthStore } from "@/stores/auth";
@@ -73,7 +76,7 @@ function openWorkItem(id, workspaceId = wsId.value) {
   router.replace({
     name: "WorkItemDetail",
     params: { wsId: workspaceId, id },
-    query: route.query,
+    query: withoutNotificationTarget(route.query),
   });
 }
 </script>

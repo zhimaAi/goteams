@@ -304,6 +304,14 @@ export function updateRequirement(wsId, reqId, data) {
   });
 }
 
+export function linkRequirementChildren(wsId, reqId, ids) {
+  return request({
+    url: `/api/workspaces/${wsId}/requirements/${reqId}/children`,
+    method: "POST",
+    data: { ids },
+  });
+}
+
 export function listRequirementWorkLogs(wsId, reqId) {
   return request({
     url: `/api/workspaces/${wsId}/requirements/${reqId}/work-logs`,

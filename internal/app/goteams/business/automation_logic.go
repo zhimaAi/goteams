@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
@@ -16,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"goteams/internal/app/goteams/define"
 )
 
 const automationSchemaVersion = 1
@@ -87,7 +90,7 @@ type AutomationCondition struct {
 	SkipWhenEmpty bool            `json:"skip_when_empty,omitempty"` // skip the condition when the value is empty
 }
 
-// AutomationAction defines one of the six action types.
+// AutomationAction 定义执行节点可配置的动作。
 type AutomationAction struct {
 	Type              string                       `json:"type"`                          // action type
 	Scope             string                       `json:"scope,omitempty"`               // trigger or parent
@@ -95,9 +98,11 @@ type AutomationAction struct {
 	Updates           []AutomationFieldUpdate      `json:"updates,omitempty"`             // field update list
 	Template          string                       `json:"template,omitempty"`            // text template, also the robot text message
 	Parent            string                       `json:"parent,omitempty"`              // parent requirement setting for the new work item
+	ChildMode         string                       `json:"child_mode,omitempty"`          // fixed 或 copy
+	PerAssignee       bool                         `json:"per_assignee,omitempty"`        // 复制时为每个处理人创建一条子需求
+	Priority          *AutomationCreateField       `json:"priority,omitempty"`            // 兼容已有自动化规则，创建时由父需求或工作空间默认值决定。
 	Description       string                       `json:"description,omitempty"`         // description template of the created requirement
 	Status            *AutomationCreateField       `json:"status,omitempty"`              // status of the created requirement
-	Priority          *AutomationCreateField       `json:"priority,omitempty"`            // priority of the created requirement
 	Version           *AutomationCreateField       `json:"version,omitempty"`             // version of the created requirement
 	Assignee          *AutomationCreateField       `json:"assignee,omitempty"`            // assignees of the created requirement
 	PlannedStart      string                       `json:"planned_start,omitempty"`       // planned start keyword: trigger, today, tomorrow or day_after_tomorrow
@@ -301,7 +306,7 @@ func validateAutomationConditionModules(relation string, modules []AutomationCon
 	return nil
 }
 
-// validateAutomationAction validates the parameters required by each of the six action types.
+// validateAutomationAction 校验各动作的必填参数。
 func validateAutomationAction(action AutomationAction) error {
 	invalid := func(message string) error { return fmt.Errorf("%w: %s", ErrAutomationConfigInvalid, message) }
 	switch action.Type {
@@ -333,11 +338,27 @@ func validateAutomationAction(action AutomationAction) error {
 		if !validAutomationScope(action.Scope) || strings.TrimSpace(action.Template) == "" {
 			return invalid("comment action is incomplete")
 		}
-	case "create_requirement":
-		if !oneOf(action.Parent, "trigger", "empty") || strings.TrimSpace(action.Template) == "" {
+	case "create_requirement", "create_child_requirement":
+		if action.Type == "create_child_requirement" {
+			if !oneOf(action.ChildMode, "fixed", "copy") || action.Parent != "" || action.TargetWorkspaceID != 0 {
+				return invalid("child requirement action is incomplete")
+			}
+			if action.ChildMode == "copy" {
+				if !action.PerAssignee {
+					return invalid("child copy requires per-assignee creation")
+				}
+				return nil
+			}
+			if action.PerAssignee {
+				return invalid("per-assignee creation requires copy mode")
+			}
+		} else if !oneOf(action.Parent, "trigger", "empty") {
 			return invalid("create action is incomplete")
 		}
-		for _, field := range []*AutomationCreateField{action.Status, action.Priority, action.Version} {
+		if strings.TrimSpace(action.Template) == "" {
+			return invalid("create action is incomplete")
+		}
+		for _, field := range []*AutomationCreateField{action.Status, action.Version} {
 			if field == nil {
 				continue
 			}
@@ -685,6 +706,23 @@ func automationNumber(value any) (float64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// automationSnapshotConditionFields 从已有快照的 ParentID 投影父需求条件，不修改快照中的可复制字段。
+func automationSnapshotConditionFields(trigger *AutomationWorkItemSnapshot) map[string]any {
+	if trigger == nil {
+		return nil
+	}
+	if trigger.Type != define.TypeKeyRequirement {
+		return trigger.Fields
+	}
+	fields := make(map[string]any, len(trigger.Fields)+1)
+	maps.Copy(fields, trigger.Fields)
+	fields["parent_id"] = nil
+	if trigger.ParentID > 0 {
+		fields["parent_id"] = trigger.ParentID
+	}
+	return fields
 }
 
 // evaluateAutomationBranches returns the first matching branch and fields skipped before that match.

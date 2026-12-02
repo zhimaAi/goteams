@@ -225,6 +225,7 @@
         <div class="rule-modal-title">
           <span class="required-label">{{ $t("automation_ruleName") }}</span>
           <a-input
+            ref="ruleNameInput"
             v-model:value="ruleName"
             :maxlength="200"
             :placeholder="$t('automation_ruleNamePlaceholder')"
@@ -272,7 +273,7 @@
         </aside>
 
         <section class="step-editor">
-          <div class="step-editor-content">
+          <div ref="stepEditorContent" class="step-editor-content">
             <template v-if="selectedStep === 'trigger'">
               <h3 class="editor-title">
                 <span class="flow-icon trigger-icon"><CalendarOutlined /></span>
@@ -510,7 +511,10 @@
                         "
                       />
                     </template>
-                    <div class="branch-section-head">
+                    <div
+                      class="branch-section-head"
+                      :data-branch-id="branch.id"
+                    >
                       <span class="branch-section-label">{{
                         $t("automation_conditionsLabel")
                       }}</span>
@@ -577,6 +581,10 @@
                         v-for="(condition, conditionIndex) in module.conditions"
                         :key="condition.id"
                         class="condition-row"
+                        :class="{
+                          'condition-skip-hidden':
+                            condition.field_key === 'parent_id',
+                        }"
                       >
                         <a-select
                           v-model:value="condition.field_key"
@@ -822,7 +830,15 @@
 </template>
 
 <script setup>
-import { computed, markRaw, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {
+  computed,
+  markRaw,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from "vue";
 import dayjs from "dayjs";
 import { message } from "ant-design-vue";
 import {
@@ -910,6 +926,8 @@ const executionDates = ref([]);
 const ruleModalOpen = ref(false);
 const savingRule = ref(false);
 const validationAttempted = ref(false);
+const ruleNameInput = ref();
+const stepEditorContent = ref();
 const copyingRuleId = ref();
 const copyModalOpen = ref(false);
 const copyProjects = ref([]);
@@ -1124,11 +1142,14 @@ const editableFieldOptions = computed(() =>
     .filter((item) => item.editable && !isCascaderJudgmentField(item))
     .map((item) => ({ value: item.key, label: item.label })),
 );
-const allFieldOptions = computed(() =>
-  (metadata.value.fields || [])
+const allFieldOptions = computed(() => [
+  ...(metadata.value.fields || [])
     .filter((item) => !isCascaderJudgmentField(item))
     .map((item) => ({ value: item.key, label: item.label })),
-);
+  ...(ruleConfig.value.trigger.object === "requirement"
+    ? [option("parent_id", "automation_parentRequirement")]
+    : []),
+]);
 const triggerField = computed(() =>
   fieldByKey(ruleConfig.value.trigger.field_key),
 );
@@ -1144,9 +1165,6 @@ const triggerStatusInvalid = computed(() =>
     triggerStatuses.value,
     ruleConfig.value.trigger.to_status_id,
   ),
-);
-const hasInvalidReferences = computed(() =>
-  automationConfigHasInvalidReferences(ruleConfig.value, metadata.value),
 );
 
 function option(value, key) {
@@ -1185,7 +1203,7 @@ function withMissingOption(options, value) {
 function isConditionFieldInvalid(condition) {
   return referenceMissing(allFieldOptions.value, condition.field_key);
 }
-function automationConfigHasInvalidReferences(config, source) {
+function findInvalidReference(config, source) {
   source = source || {};
   const fields = source.fields || [];
   const requirementFields = source.requirement_fields || [];
@@ -1212,7 +1230,7 @@ function automationConfigHasInvalidReferences(config, source) {
         fields.find((item) => item.key === trigger.field_key),
       ))
   )
-    return true;
+    return { step: "trigger" };
   const triggerFieldMeta = fields.find(
     (item) => item.key === trigger.field_key,
   );
@@ -1226,19 +1244,28 @@ function automationConfigHasInvalidReferences(config, source) {
       trigger.field_value,
     )
   )
-    return true;
+    return { step: "trigger" };
   if (
     trigger.event === "status" &&
     trigger.to_status_id &&
     !statuses[trigger.object]?.has(Number(trigger.to_status_id))
   )
-    return true;
+    return { step: "trigger" };
   for (const node of config.nodes || []) {
     const branches =
       node.mode === "conditional" ? conditionalBranches(node) : [];
     for (const branch of branches) {
       for (const module of branch.modules || []) {
         for (const condition of module.conditions || []) {
+          if (condition.field_key === "parent_id") {
+            if (
+              trigger.object !== "requirement" ||
+              (condition.operator &&
+                !["empty", "not_empty"].includes(condition.operator))
+            )
+              return { step: node.id, branchId: branch.id };
+            continue;
+          }
           if (
             condition.field_key &&
             (!fieldKeys.has(condition.field_key) ||
@@ -1246,7 +1273,7 @@ function automationConfigHasInvalidReferences(config, source) {
                 fields.find((item) => item.key === condition.field_key),
               ))
           )
-            return true;
+            return { step: node.id, branchId: branch.id };
           const field = fields.find((item) => item.key === condition.field_key);
           if (
             !["empty", "not_empty"].includes(condition.operator) &&
@@ -1257,15 +1284,25 @@ function automationConfigHasInvalidReferences(config, source) {
               condition.value,
             )
           )
-            return true;
+            return { step: node.id, branchId: branch.id };
         }
       }
     }
     const actions =
       node.mode === "direct"
-        ? [node.action]
-        : branches.flatMap((branch) => branch.actions || []);
-    for (const action of actions) {
+        ? [{ action: node.action }]
+        : branches.flatMap((branch) =>
+            (branch.actions || []).map((action) => ({
+              action,
+              branchId: branch.id,
+            })),
+          );
+    for (const { action, branchId } of actions) {
+      if (
+        action?.type === "create_child_requirement" &&
+        trigger.object !== "requirement"
+      )
+        return { step: node.id, branchId };
       if (
         action?.type === "status_transition" &&
         action.transitions?.some(
@@ -1276,7 +1313,7 @@ function automationConfigHasInvalidReferences(config, source) {
             ]?.has(Number(item.target_status_id)),
         )
       )
-        return true;
+        return { step: node.id, branchId };
       if (action?.type === "field_update") {
         const targetFields =
           action.scope === "trigger" ? fields : requirementFields;
@@ -1284,11 +1321,13 @@ function automationConfigHasInvalidReferences(config, source) {
         const targetType =
           action.scope === "trigger" ? trigger.object : "requirement";
         for (const update of action.updates || []) {
-          if (update.field_key && !targets.has(update.field_key)) return true;
+          if (update.field_key && !targets.has(update.field_key))
+            return { step: node.id, branchId };
           if (update.value_source !== "fixed" && update.source_field_key) {
             const sourceKeys =
               update.value_source === "trigger" ? fieldKeys : requirementKeys;
-            if (!sourceKeys.has(update.source_field_key)) return true;
+            if (!sourceKeys.has(update.source_field_key))
+              return { step: node.id, branchId };
           }
           const field = targetFields.find(
             (item) => item.key === update.field_key,
@@ -1297,17 +1336,21 @@ function automationConfigHasInvalidReferences(config, source) {
             update.value_source === "fixed" &&
             metadataFieldValueInvalid(source, targetType, field, update.value)
           )
-            return true;
+            return { step: node.id, branchId };
         }
       }
-      if (action?.type === "create_requirement") {
+      if (
+        action?.type === "create_requirement" ||
+        (action?.type === "create_child_requirement" &&
+          action.child_mode === "fixed")
+      ) {
         if (
           action.status?.source === "fixed" &&
           action.status.value &&
           !statuses.requirement.has(Number(action.status.value))
         )
-          return true;
-        for (const key of ["priority", "version", "assignee"]) {
+          return { step: node.id, branchId };
+        for (const key of ["version", "assignee"]) {
           const item = action[key];
           if (item?.source !== "fixed") continue;
           const field = requirementFields.find((meta) => meta.key === key);
@@ -1319,7 +1362,7 @@ function automationConfigHasInvalidReferences(config, source) {
               key === "assignee" ? item.values : item.value,
             )
           )
-            return true;
+            return { step: node.id, branchId };
         }
       }
       if (
@@ -1329,10 +1372,10 @@ function automationConfigHasInvalidReferences(config, source) {
           (item) => Number(item.id) === Number(action.target_workspace_id),
         )
       )
-        return true;
+        return { step: node.id, branchId };
     }
   }
-  return false;
+  return null;
 }
 function metadataFieldValueInvalid(source, itemType, field, value) {
   if (!field || value === undefined || value === null || value === "")
@@ -1389,6 +1432,7 @@ function nodeSummary(node) {
     field_update: "automation_actionField",
     add_comment: "automation_actionComment",
     create_requirement: "automation_actionCreate",
+    create_child_requirement: "automation_actionCreateChild",
     copy_work_item: "automation_actionCopy",
     webhook: "automation_actionWebhook",
   }[node.action?.type];
@@ -1449,7 +1493,17 @@ function stripUI(value) {
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(
     Object.entries(value)
-      .filter(([key, item]) => key !== "id" && item !== undefined)
+      .filter(
+        ([key, item]) =>
+          key !== "id" &&
+          item !== undefined &&
+          !(
+            key === "priority" &&
+            ["create_requirement", "create_child_requirement"].includes(
+              value.type,
+            )
+          ),
+      )
       .map(([key, item]) => [key, stripUI(item)]),
   );
 }
@@ -1648,8 +1702,13 @@ function conditionValuePresent(value) {
 function resetCondition(condition) {
   condition.operator = undefined;
   condition.value = undefined;
+  if (condition.field_key === "parent_id") condition.skip_when_empty = false;
 }
 function operatorOptions(key, currentOperator) {
+  if (key === "parent_id")
+    return ["empty", "not_empty"].map((value) =>
+      option(value, `automation_operator_${value}`),
+    );
   return automationOperatorOptions(fieldByKey(key), currentOperator, t);
 }
 
@@ -1686,12 +1745,18 @@ function actionComplete(action) {
     );
   if (action.type === "add_comment")
     return action.scope && templateValid(action.template);
-  if (action.type === "create_requirement") {
-    const optionFieldsComplete = [
-      action.status,
-      action.priority,
-      action.version,
-    ].every((item) => !item || item.source !== "fixed" || item.value);
+  if (
+    action.type === "create_child_requirement" &&
+    action.child_mode === "copy"
+  )
+    return action.per_assignee === true;
+  if (
+    action.type === "create_requirement" ||
+    action.type === "create_child_requirement"
+  ) {
+    const optionFieldsComplete = [action.status, action.version].every(
+      (item) => !item || item.source !== "fixed" || item.value,
+    );
     const assigneeComplete =
       !action.assignee ||
       action.assignee.source !== "fixed" ||
@@ -1699,7 +1764,9 @@ function actionComplete(action) {
     const descriptionValid =
       !action.description?.trim() || templateValid(action.description);
     return (
-      action.parent &&
+      (action.type === "create_requirement"
+        ? action.parent
+        : action.child_mode === "fixed") &&
       templateValid(action.template) &&
       optionFieldsComplete &&
       assigneeComplete &&
@@ -1737,38 +1804,76 @@ function conditionalBranchComplete(branch) {
       ),
   );
 }
-// Validate the editor immediately; the backend remains the strict authority.
-function configComplete() {
-  const trigger = ruleConfig.value.trigger;
+function findConfigIssue() {
+  if (!ruleName.value.trim()) return { name: true };
+  const { trigger, nodes } = ruleConfig.value;
   if (
-    hasInvalidReferences.value ||
-    !ruleName.value.trim() ||
     !trigger.object ||
-    !trigger.event
+    !trigger.event ||
+    (trigger.event === "comment" && !trigger.comment_change) ||
+    (trigger.event === "status" && !trigger.to_status_id) ||
+    (trigger.event === "field" &&
+      (!trigger.field_key ||
+        !trigger.field_change ||
+        (trigger.field_change !== "any" && !triggerFieldValueValid())))
   )
-    return false;
-  if (trigger.event === "comment" && !trigger.comment_change) return false;
-  if (trigger.event === "status" && !trigger.to_status_id) return false;
-  if (
-    trigger.event === "field" &&
-    (!trigger.field_key ||
-      !trigger.field_change ||
-      (trigger.field_change !== "any" && !triggerFieldValueValid()))
-  )
-    return false;
-  return ruleConfig.value.nodes.every((node) => {
-    if (node.mode === "direct") return actionComplete(node.action);
-    if (node.mode === "conditional")
-      return conditionalBranches(node).every(conditionalBranchComplete);
-    return false;
-  });
+    return { step: "trigger" };
+  const invalidReference = findInvalidReference(
+    ruleConfig.value,
+    metadata.value,
+  );
+  if (invalidReference) return invalidReference;
+
+  for (const node of nodes) {
+    if (node.mode === "conditional") {
+      const branch = conditionalBranches(node).find(
+        (item) => !conditionalBranchComplete(item),
+      );
+      if (branch) return { step: node.id, branchId: branch.id };
+    } else if (node.mode !== "direct" || !actionComplete(node.action)) {
+      return { step: node.id };
+    }
+  }
+  return null;
+}
+async function revealConfigIssue(issue) {
+  if (issue.name) {
+    await nextTick();
+    ruleNameInput.value?.focus();
+    return;
+  }
+
+  selectedStep.value = issue.step;
+  pickingModeNodeId.value = undefined;
+  if (issue.branchId)
+    collapsedBranchIds.value = collapsedBranchIds.value.filter(
+      (id) => id !== issue.branchId,
+    );
+  await nextTick();
+
+  const editor = stepEditorContent.value;
+  if (!editor) return;
+  const branchHeader = issue.branchId
+    ? editor.querySelector(`[data-branch-id="${CSS.escape(issue.branchId)}"]`)
+    : null;
+  const section = branchHeader?.closest(".ant-collapse-content") || editor;
+  const error = Array.from(
+    section.querySelectorAll(
+      ".ant-form-item-has-error, .ant-select-status-error, .ant-input-status-error, .ant-picker-status-error",
+    ),
+  ).find((element) => element.getClientRects().length > 0);
+  const target = error || branchHeader;
+  if (target) target.scrollIntoView({ block: "center" });
+  else editor.scrollTop = 0;
 }
 // Create and edit share config cleanup and submission.
 async function saveRule() {
   if (!canManage.value) return;
   validationAttempted.value = true;
-  if (!configComplete()) {
+  const issue = findConfigIssue();
+  if (issue) {
     message.warning(t("automation_completeConfig"));
+    await revealConfigIssue(issue);
     return;
   }
   savingRule.value = true;
@@ -1842,7 +1947,7 @@ async function submitCopyRule() {
       config.trigger?.object || "requirement",
       record.id,
     );
-    if (automationConfigHasInvalidReferences(config, copyMetadata)) {
+    if (findInvalidReference(config, copyMetadata)) {
       message.warning(t("automation_copyBlocked"));
       return;
     }
@@ -2455,6 +2560,13 @@ onMounted(() => {
   gap: 8px;
   align-items: center;
   margin-top: 10px;
+  > * {
+    min-width: 0;
+  }
+}
+.condition-skip-hidden > :deep(.ant-checkbox-wrapper) {
+  // Reserve the same column width for fields that do not support skipping.
+  visibility: hidden;
 }
 .execution-summary {
   display: grid;

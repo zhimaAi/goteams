@@ -65,7 +65,8 @@ type ListNotificationsModel struct {
 var notificationCategoryEvents = map[string][]string{
 	`work_item_changes`: {define.NotificationEventItemUpdated, define.NotificationEventItemAssigned},
 	`urges`:             {define.NotificationEventIssueInviteUrged},
-	`comments`:          {define.NotificationEventCommentReplied, define.NotificationEventAssigneeCommented, define.NotificationEventMention},
+	`comments`:          {define.NotificationEventCommentReplied, define.NotificationEventAssigneeCommented, define.NotificationEventMention, define.NotificationEventIssueInviteCommented},
+	`satisfaction`:      {define.NotificationEventSatisfactionSubmitted},
 	`warnings`:          {define.NotificationEventWarningNotification},
 	`sla`:               {define.NotificationEventSlaOverdue, define.NotificationEventSlaWarning, define.NotificationEventWorkItemSLA},
 	`workspace_access`:  {define.NotificationEventWorkspaceAccessRequested, define.NotificationEventWorkspaceMemberAdded},
@@ -128,16 +129,41 @@ func newAssigneeNotificationRecipients(actorID int, newIDs, oldIDs []int) []int 
 	return recipients
 }
 
+// createIssueFeedbackNotificationsTx 将客户反馈发给当前处理人，不解析外部留言中的 @ 文本。
+func createIssueFeedbackNotificationsTx(tx *sql.Tx, event notificationEvent) error {
+	const query = `SELECT CAST(assignee_ids AS text) AS assignee_ids FROM ` + define.TableRequirements + `
+		WHERE admin_id = $1 AND workspace_id = $2 AND id = $3`
+	rows, err := msql.RawValues(define.Postgres, query, tx, event.AdminID, event.WorkspaceID, event.ItemID)
+	if err != nil {
+		logs.Error("sql:%s, err:%s", query, err.Error())
+		return err
+	}
+	if len(rows) == 0 {
+		return ErrRequirementNotFound
+	}
+	for _, recipientID := range newAssigneeNotificationRecipients(0, parseStoredAssigneeIDs(rows[0][`assignee_ids`]), nil) {
+		event.RecipientID = recipientID
+		if err = CreateNotificationTx(tx, event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CreateNotificationTx inserts one notification in the caller's transaction.
 func CreateNotificationTx(tx *sql.Tx, event notificationEvent) error {
 	if event.AdminID <= 0 || event.RecipientID <= 0 || event.WorkspaceID <= 0 || event.ItemID <= 0 || event.EventType == `` {
 		return nil
 	}
-	_, err := msql.RawExec(define.Postgres, `INSERT INTO notifications
+	const query = `INSERT INTO ` + define.TableNotifications + `
 		(admin_id, recipient_user_id, workspace_id, requirement_id, event_type, actor_user_id, field_name, content, read_at, created_at)
 		SELECT r.admin_id, $1, r.workspace_id, r.id, $2, $3, $4, $5, 0, $6
-		FROM requirements r WHERE r.admin_id = $7 AND r.workspace_id = $8 AND r.id = $9`, tx,
+		FROM ` + define.TableRequirements + ` r WHERE r.admin_id = $7 AND r.workspace_id = $8 AND r.id = $9`
+	_, err := msql.RawExec(define.Postgres, query, tx,
 		event.RecipientID, event.EventType, event.ActorID, event.FieldName, event.Content, tool.Time2Int(), event.AdminID, event.WorkspaceID, event.ItemID)
+	if err != nil {
+		logs.Error("sql:%s, err:%s", query, err.Error())
+	}
 	return err
 }
 

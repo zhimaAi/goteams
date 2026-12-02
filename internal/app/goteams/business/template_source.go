@@ -2,7 +2,11 @@
 
 package business
 
-import "goteams/internal/app/goteams/define"
+import (
+	"slices"
+
+	"goteams/internal/app/goteams/define"
+)
 
 // Template package source keys: one per JSON file inside data/<workspace_id>/ of a template
 // package. The value is the entry base name, so it is part of the package format and of the
@@ -43,7 +47,11 @@ const (
 	SrcDashboardCards           = `dashboard_cards`
 	// SrcDashboardAnnouncements carries the one project announcement row (at most one per
 	// workspace, like workspace_issue_invites).
-	SrcDashboardAnnouncements = `dashboard_announcements`
+	SrcDashboardAnnouncements        = `dashboard_announcements`
+	SrcWorkspaceStatusActions        = `workspace_status_actions`
+	SrcWorkspaceStatusActionMappings = `workspace_status_action_mappings`
+	SrcSLASettings                   = `workspace_sla_settings`
+	SrcSatisfactionConfigs           = `workspace_issue_satisfaction_configs`
 )
 
 // Derived row keys the exporter appends on top of TemplateTable.Columns. They are computed at
@@ -84,9 +92,7 @@ type TemplateTable struct {
 	OrderBy       string   // ORDER BY clause; also the array order inside the package
 }
 
-// templateTables is the complete source set: 26 entries in the copy flow's dependency order.
-// The exporter reads exactly these tables, the package reader validates packages against them,
-// and the copy side reads the resulting package entries by the Src* keys.
+// templateTables 定义导出及读取端共用的基础数据源。
 var templateTables = []TemplateTable{
 	{
 		Name:    SrcWorkspaceStatuses,
@@ -308,12 +314,22 @@ var templateTables = []TemplateTable{
 	},
 }
 
-// templateTableByName returns the source definition of a package entry base name.
-func templateTableByName(name string) (TemplateTable, bool) {
+// templateServiceSources 是新版模板包中一并提供的工单设置数据源。
+var templateServiceSources = []string{
+	SrcWorkspaceStatusActions,
+	SrcWorkspaceStatusActionMappings,
+	SrcSLASettings,
+	SrcSatisfactionConfigs,
+}
+
+func isTemplateSource(name string) bool {
+	if slices.Contains(templateServiceSources, name) {
+		return true
+	}
 	for _, table := range templateTables {
 		if table.Name == name {
-			return table, true
+			return true
 		}
 	}
-	return TemplateTable{}, false
+	return false
 }

@@ -47,6 +47,37 @@
         </div>
       </div>
 
+      <template v-if="action.type === 'create_child_requirement'">
+        <a-form-item :label="$t('automation_childCreationMode')">
+          <a-select
+            :value="action.child_mode"
+            :options="[
+              option('fixed', 'automation_childFixed'),
+              option('copy', 'automation_childCopy'),
+            ]"
+            @change="setChildMode"
+          />
+        </a-form-item>
+        <a-form-item
+          v-if="action.child_mode === 'copy'"
+          :label="$t('workspace_field_assignee')"
+          required
+        >
+          <a-select
+            :value="action.per_assignee === true ? 'per_assignee' : undefined"
+            :options="[
+              option('per_assignee', 'automation_childOnePerAssignee'),
+            ]"
+            :status="
+              props.showErrors && action.per_assignee !== true
+                ? 'error'
+                : undefined
+            "
+            @change="action.per_assignee = true"
+          />
+        </a-form-item>
+      </template>
+
       <template v-if="action.type === 'status_transition'">
         <div
           v-for="(item, index) in action.transitions"
@@ -267,8 +298,15 @@
         </a-form-item>
       </template>
 
-      <template v-else-if="action.type === 'create_requirement'">
+      <template
+        v-else-if="
+          action.type === 'create_requirement' ||
+          (action.type === 'create_child_requirement' &&
+            action.child_mode === 'fixed')
+        "
+      >
         <a-form-item
+          v-if="action.type === 'create_requirement'"
           :label="$t('automation_parentRequirement')"
           required
           :validate-status="
@@ -598,6 +636,16 @@ const actionTypes = computed(() => [
     "automation_actionCreateDesc",
     FileAddOutlined,
   ),
+  ...(props.triggerType === "requirement"
+    ? [
+        actionOption(
+          "create_child_requirement",
+          "automation_actionCreateChild",
+          "automation_actionCreateChildDesc",
+          FileAddOutlined,
+        ),
+      ]
+    : []),
   actionOption(
     "copy_work_item",
     "automation_actionCopy",
@@ -663,13 +711,6 @@ const createOptionFields = computed(() => [
     label: t("workspace_field_status"),
     trigger: t("automation_createStatusTrigger"),
     options: statusOptions(),
-    multiple: false,
-  },
-  {
-    key: "priority",
-    label: t("workspace_field_priority"),
-    trigger: t("automation_createPriorityTrigger"),
-    options: fieldOptions("priority"),
     multiple: false,
   },
   {
@@ -858,6 +899,14 @@ function setCreateFieldSource(key, source) {
 function selectAction(type) {
   if (action.value.type !== type) resetAction(type);
 }
+function setChildMode(mode) {
+  action.value = {
+    id: action.value.id,
+    type: "create_child_requirement",
+    child_mode: mode,
+    ...(mode === "fixed" ? { template: "", description: "" } : {}),
+  };
+}
 // 切换动作类型时丢弃旧类型字段，避免提交无效配置。
 function resetAction(type) {
   const defaults = {
@@ -867,6 +916,12 @@ function resetAction(type) {
     create_requirement: {
       type,
       parent: "empty",
+      template: "",
+      description: "",
+    },
+    create_child_requirement: {
+      type,
+      child_mode: "fixed",
       template: "",
       description: "",
     },

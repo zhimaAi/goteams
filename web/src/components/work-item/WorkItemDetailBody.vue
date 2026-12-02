@@ -166,6 +166,27 @@
             >
               <PlusOutlined /> {{ $t("requirement_quick_add_child") }}
             </a-button>
+            <a-button
+              v-if="canLinkChildRequirement"
+              type="link"
+              class="quick-add"
+              :loading="linkChildSaving"
+              @click="linkChildPickerOpen = true"
+            >
+              <LinkOutlined /> {{ $t("requirement_linkRequirement") }}
+            </a-button>
+            <RequirementRelationPicker
+              v-if="canLinkChildRequirement && linkChildPickerOpen"
+              :ws-id="wsId"
+              :exclude-id="detail.id"
+              :category-id="Number(detail.category_id) || 0"
+              mode="child"
+              auto-open
+              multiple
+              :confirm-selection="linkChildRequirements"
+              :saving="linkChildSaving"
+              @close="linkChildPickerOpen = false"
+            />
             <div v-if="childRequirements.length" class="relation-table">
               <div class="relation-row relation-head">
                 <span>{{ $t("workspace_workItemTitle") }}</span>
@@ -398,6 +419,9 @@
       <div class="comments-container">
         <RequirementComments
           :open="open"
+          :initial-feedback-tab="initialFeedbackTab"
+          :navigation-token="navigationToken"
+          :navigation-ready="!loading && Boolean(workspaceMetadata)"
           :ws-id="wsId"
           :requirement-id="requirementId"
           :can-edit="canEdit"
@@ -1084,6 +1108,7 @@ import dayjs from "dayjs";
 import {
   DownOutlined,
   ExportOutlined,
+  LinkOutlined,
   PlusOutlined,
 } from "@ant-design/icons-vue";
 import IssueProcessingRecords from "./IssueProcessingRecords.vue";
@@ -1131,6 +1156,9 @@ const {
   resizeDrawerByKeyboard,
   detail,
   detailTab,
+  initialTab,
+  initialFeedbackTab,
+  navigationToken,
   detailReloadKey,
   propertiesCollapsed,
   editingParent,
@@ -1146,6 +1174,10 @@ const {
   historyLoading,
   historyLoaded,
   childRequirements,
+  canLinkChildRequirement,
+  linkChildPickerOpen,
+  linkChildSaving,
+  linkChildRequirements,
   relatedDefects,
   attachments,
   members,
@@ -1263,6 +1295,34 @@ const moreTabs = computed(() => [
     : []),
   { key: "agent", label: t("agent_tab_title") },
 ]);
+let appliedNavigation = "";
+watch(
+  [
+    open,
+    loading,
+    wsId,
+    requirementId,
+    navigationToken,
+    initialTab,
+    initialFeedbackTab,
+  ],
+  () => {
+    if (!open.value) {
+      appliedNavigation = "";
+      return;
+    }
+    if (loading.value || !detail.value || !navigationToken?.value) return;
+    const key = `${wsId.value}:${requirementId.value}:${navigationToken.value}:${initialTab.value}:${initialFeedbackTab.value}`;
+    if (key === appliedNavigation) return;
+    appliedNavigation = key;
+    detailTab.value = [...primaryTabs.value, ...moreTabs.value].some(
+      (item) => item.key === initialTab.value,
+    )
+      ? initialTab.value
+      : "desc";
+  },
+  { immediate: true, flush: "post" },
+);
 function selectMoreTab(key) {
   detailTab.value = key;
   handleDetailTabChange(key);

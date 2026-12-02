@@ -278,7 +278,7 @@ func runAutomationExecution(ctx context.Context, execution *automationExecution)
 				types[field.Key] = field.Type
 			}
 		}
-		matchedBranch, skippedFields := evaluateAutomationBranches(flow, trigger.Fields, types)
+		matchedBranch, skippedFields := evaluateAutomationBranches(flow, automationSnapshotConditionFields(trigger), types)
 		matched := matchedBranch >= 0
 		execution.Logs = append(execution.Logs, AutomationLog{Time: time.Now().Unix(), Key: map[bool]string{true: "automation_log_condition_matched", false: "automation_log_condition_unmatched"}[matched], Parameters: map[string]any{"skipped_fields": skippedFields}})
 		for branchIndex, branch := range automationConditionBranches(flow) {
@@ -344,7 +344,7 @@ func runAutomationActionWithRetry(ctx context.Context, execution *automationExec
 	return lastErr
 }
 
-// executeAutomationAction dispatches the six action types; local actions and checkpoints share a transaction.
+// executeAutomationAction 执行动作，本地动作与执行检查点共享事务。
 func executeAutomationAction(execution *automationExecution, nodeIndex int, action AutomationAction) (succeeded, skipped bool, reason string, err error) {
 	if action.Type == "webhook" {
 		skipped, reason, err = executeAutomationWebhook(execution, nodeIndex, action)
@@ -377,6 +377,22 @@ func executeAutomationAction(execution *automationExecution, nodeIndex int, acti
 		succeeded, skipped, reason, err = executeAutomationCommentTx(tx, execution, action)
 	case "create_requirement":
 		succeeded, skipped, reason, err = executeAutomationCreateTx(tx, execution, action)
+	case "create_child_requirement":
+		event := execution.Snapshot.Event
+		if event.ItemType != define.TypeKeyRequirement || event.ItemID <= 0 {
+			skipped, reason = true, "parent_missing"
+			break
+		}
+		action.Parent = "trigger"
+		if action.ChildMode == "copy" {
+			action.TargetWorkspaceID = execution.WorkspaceID
+			succeeded, skipped, reason, err = executeAutomationCopyTx(tx, execution, action)
+		} else {
+			succeeded, skipped, reason, err = executeAutomationCreateTx(tx, execution, action)
+		}
+		if errors.Is(err, ErrRequirementRelationInvalid) {
+			succeeded, skipped, reason, err = false, true, "parent_missing", nil
+		}
 	case "copy_work_item":
 		succeeded, skipped, reason, err = executeAutomationCopyTx(tx, execution, action)
 	default:
@@ -385,7 +401,18 @@ func executeAutomationAction(execution *automationExecution, nodeIndex int, acti
 	if err != nil {
 		return false, false, "", err
 	}
-	if err = checkpointAutomationNodeTx(tx, execution, nodeIndex, succeeded, map[bool]string{true: "automation_log_node_success", false: "automation_log_node_skipped"}[succeeded], map[string]any{"action": action.Type, "reason": reason}); err != nil {
+	logKey := "automation_log_node_skipped"
+	switch {
+	case succeeded:
+		logKey = "automation_log_node_success"
+	case reason == "no_valid_assignees":
+		logKey = "automation_log_child_no_assignees"
+	case reason == "assignees_already_have_children":
+		logKey = "automation_log_child_assignees_already_have_children"
+	case reason == "parent_missing":
+		logKey = "automation_log_child_parent_missing"
+	}
+	if err = checkpointAutomationNodeTx(tx, execution, nodeIndex, succeeded, logKey, map[string]any{"action": action.Type, "reason": reason}); err != nil {
 		return false, false, "", err
 	}
 	if err = tx.Commit(); err != nil {
@@ -670,14 +697,9 @@ func executeAutomationCreateTx(tx *sql.Tx, execution *automationExecution, actio
 		} else if trigger != nil {
 			candidate = cast.ToInt(trigger.Fields["status"])
 		}
-		resolved := false
-		if candidate > 0 {
-			statusRows, queryErr := msql.RawValues(define.Postgres, `SELECT id FROM workspace_statuses WHERE admin_id=$1 AND workspace_id=$2 AND type_key=$3 AND id=$4`, tx,
-				execution.AdminID, execution.WorkspaceID, define.TypeKeyRequirement, candidate)
-			if queryErr != nil {
-				return false, false, "", queryErr
-			}
-			resolved = len(statusRows) > 0
+		resolved, queryErr := automationRequirementStatusExistsTx(tx, execution, candidate)
+		if queryErr != nil {
+			return false, false, "", queryErr
 		}
 		if resolved {
 			statusID = candidate
@@ -690,7 +712,7 @@ func executeAutomationCreateTx(tx *sql.Tx, execution *automationExecution, actio
 	createFields := []struct {
 		key   string
 		field *AutomationCreateField
-	}{{"priority", action.Priority}, {"version", action.Version}, {"assignee", action.Assignee}}
+	}{{"version", action.Version}, {"assignee", action.Assignee}}
 	for _, item := range createFields {
 		if item.field == nil {
 			continue
@@ -703,8 +725,8 @@ func executeAutomationCreateTx(tx *sql.Tx, execution *automationExecution, actio
 			}
 		} else if trigger != nil {
 			value = trigger.Fields[item.key]
-			if item.key == "assignee" && len(trigger.AssigneeIDs) > 0 {
-				value = trigger.AssigneeIDs
+			if item.key == "assignee" {
+				value = automationSnapshotAssigneeIDs(trigger)
 			}
 		}
 		// An empty source value simply leaves the field empty; that is expected and not logged.
@@ -724,8 +746,6 @@ func executeAutomationCreateTx(tx *sql.Tx, execution *automationExecution, actio
 			continue
 		}
 		switch item.key {
-		case "priority":
-			priorityID = cast.ToInt(mapped)
 		case "version":
 			versionID = cast.ToInt(mapped)
 		case "assignee":
@@ -733,16 +753,24 @@ func executeAutomationCreateTx(tx *sql.Tx, execution *automationExecution, actio
 		}
 	}
 	description := strings.TrimSpace(renderAutomationTemplate(action.Description, values))
-	categoryId, err := automationChildCategoryTx(tx, execution.AdminID, execution.WorkspaceID, parentID)
+	categoryId, priorityID, err := automationRequirementPlacementTx(tx, execution.AdminID, execution.WorkspaceID, parentID, priorityID)
 	if err != nil {
 		return false, false, "", err
 	}
+	now := time.Now().Unix()
+	var completedAt int64
+	if action.Type == "create_child_requirement" {
+		completedAt, err = initialCompletionTime(execution.AdminID, execution.WorkspaceID, define.TypeKeyRequirement, statusID, now)
+		if err != nil {
+			return false, false, "", err
+		}
+	}
 	rows, err := msql.RawValues(define.Postgres, `INSERT INTO requirements(admin_id,workspace_id,parent_id,title,description,type,priority,status_id,
-		assignee_ids,version_id,planned_start_date,planned_end_date,created_by,created_at,updated_at,category_id)
-		VALUES($1,$2,$3,$4,$5,'requirement',$6,$7,$8,$9,$10,$11,$12,$13,$13,$14) RETURNING id`, tx,
+		assignee_ids,version_id,planned_start_date,planned_end_date,created_by,created_at,updated_at,category_id,completed_at)
+		VALUES($1,$2,$3,$4,$5,'requirement',$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$15) RETURNING id`, tx,
 		execution.AdminID, execution.WorkspaceID, parentID, title, description, priorityID, statusID,
 		pq.Array(assigneeIDs), versionID, automationCreateDateUnix(execution, trigger, action.PlannedStart, "planned_start_date"),
-		automationCreateDateUnix(execution, trigger, action.PlannedEnd, "planned_end_date"), execution.CreatorID, time.Now().Unix(), categoryId)
+		automationCreateDateUnix(execution, trigger, action.PlannedEnd, "planned_end_date"), execution.CreatorID, now, categoryId, completedAt)
 	if err != nil {
 		return false, false, "", err
 	}
@@ -752,7 +780,24 @@ func executeAutomationCreateTx(tx *sql.Tx, execution *automationExecution, actio
 	if err = recordSLACreatedTx(tx, execution.AdminID, execution.WorkspaceID, cast.ToInt(rows[0]["id"]), "automation"); err != nil {
 		return false, false, "", err
 	}
+	if action.Type == "create_child_requirement" && versionID != nil {
+		if err = RecalcVersionCounts(tx, execution.AdminID, cast.ToInt(versionID)); err != nil {
+			return false, false, "", err
+		}
+	}
 	return true, false, "", nil
+}
+
+func automationRequirementStatusExistsTx(tx *sql.Tx, execution *automationExecution, statusID int) (bool, error) {
+	if statusID <= 0 {
+		return false, nil
+	}
+	const query = `SELECT id FROM workspace_statuses WHERE admin_id=$1 AND workspace_id=$2 AND type_key=$3 AND id=$4`
+	rows, err := msql.RawValues(define.Postgres, query, tx, execution.AdminID, execution.WorkspaceID, define.TypeKeyRequirement, statusID)
+	if err != nil {
+		logs.Error("sql:%s, err:%s", query, err.Error())
+	}
+	return len(rows) > 0, err
 }
 
 // automationCreateDateUnix resolves a create_requirement date keyword into a Unix timestamp; zero leaves the field empty.
@@ -785,15 +830,20 @@ func executeAutomationCopyTx(tx *sql.Tx, execution *automationExecution, action 
 	if trigger == nil || !automationWorkspaceSupportsType(execution.AdminID, action.TargetWorkspaceID, trigger.Type) {
 		return false, true, "target_type_missing", nil
 	}
+	assigneeIDs := automationSnapshotAssigneeIDs(trigger)
 	parentID := 0
 	if action.TargetWorkspaceID == execution.WorkspaceID && action.Parent == "trigger" && trigger.Type == define.TypeKeyRequirement {
 		parentID = trigger.ID
+	}
+	copyChild := action.Type == "create_child_requirement"
+	if copyChild {
+		parentID = execution.Snapshot.Event.ItemID
 	}
 	statusID, priorityID, err := automationDefaultsTx(tx, execution.AdminID, action.TargetWorkspaceID, trigger.Type)
 	if err != nil {
 		return false, false, "", err
 	}
-	if sourcePriority := cast.ToInt(trigger.Fields["priority"]); sourcePriority > 0 {
+	if sourcePriority := cast.ToInt(trigger.Fields["priority"]); trigger.Type == define.TypeKeyDefect && sourcePriority > 0 {
 		priorityRows, queryErr := msql.RawValues(define.Postgres, `SELECT target.id FROM workspace_priorities source JOIN workspace_priorities target
 			ON target.admin_id=source.admin_id AND target.workspace_id=$3 AND target.type_key=source.type_key AND target.key=source.key
 			WHERE source.admin_id=$1 AND source.workspace_id=$2 AND source.id=$4`, tx, execution.AdminID, execution.WorkspaceID, action.TargetWorkspaceID, sourcePriority)
@@ -804,11 +854,18 @@ func executeAutomationCopyTx(tx *sql.Tx, execution *automationExecution, action 
 			priorityID = cast.ToInt(priorityRows[0]["id"])
 		}
 	}
-	// Only members of the target workspace can stay assigned after the copy.
-	assigneeIDs := trigger.AssigneeIDs
-	if len(assigneeIDs) == 0 {
-		assigneeIDs = automationAssigneeIDs(trigger.Fields["assignee"])
+	var versionID any
+	if copyChild {
+		sourceStatus := cast.ToInt(trigger.Fields["status"])
+		ok, queryErr := automationRequirementStatusExistsTx(tx, execution, sourceStatus)
+		if queryErr != nil {
+			return false, false, "", queryErr
+		}
+		if ok {
+			statusID = sourceStatus
+		}
 	}
+	// Only members of the target workspace can stay assigned after the copy.
 	if len(assigneeIDs) > 0 {
 		memberRows, queryErr := msql.RawValues(define.Postgres, `SELECT user_id FROM workspace_members WHERE admin_id=$1 AND workspace_id=$2 AND user_id=ANY($3)`, tx, execution.AdminID, action.TargetWorkspaceID, pq.Array(assigneeIDs))
 		if queryErr != nil {
@@ -816,39 +873,123 @@ func executeAutomationCopyTx(tx *sql.Tx, execution *automationExecution, action 
 		}
 		assigneeIDs = automationKeepMembers(assigneeIDs, memberRows)
 	}
-	categoryId, err := automationChildCategoryTx(tx, execution.AdminID, action.TargetWorkspaceID, parentID)
+	categoryId, priorityID, err := automationRequirementPlacementTx(tx, execution.AdminID, action.TargetWorkspaceID, parentID, priorityID)
 	if err != nil {
 		return false, false, "", err
 	}
-	rows, err := msql.RawValues(define.Postgres, `INSERT INTO requirements(admin_id,workspace_id,parent_id,title,description,type,priority,status_id,
-		assignee_ids,version_id,planned_start_date,planned_end_date,created_by,created_at,updated_at,category_id)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10,$11,$12,$13,$13,$14) RETURNING id`, tx,
-		execution.AdminID, action.TargetWorkspaceID, parentID, trigger.Title, trigger.Description, trigger.Type, priorityID, statusID,
-		pq.Array(assigneeIDs), cast.ToInt64(trigger.Fields["planned_start_date"]), cast.ToInt64(trigger.Fields["planned_end_date"]), execution.CreatorID, time.Now().Unix(), categoryId)
-	if err != nil {
-		return false, false, "", err
+	if len(assigneeIDs) > 0 && automationShouldBackfillAssigneeChildren(execution.Config.Trigger, action) {
+		assigneeIDs, err = automationAssigneesWithoutChildTx(tx, execution, parentID, assigneeIDs)
+		if err != nil {
+			return false, false, "", err
+		}
+		if len(assigneeIDs) == 0 {
+			return false, true, "assignees_already_have_children", nil
+		}
 	}
-	newID := cast.ToInt(rows[0]["id"])
-	if err = copyAutomationCustomFieldsTx(tx, execution, trigger, action.TargetWorkspaceID, newID); err != nil {
-		return false, false, "", err
+	groups := automationCopyAssigneeGroups(assigneeIDs, copyChild)
+	if len(groups) == 0 {
+		return false, true, "no_valid_assignees", nil
 	}
-	if err = createAutomationHistoryTx(tx, execution, automationHistoryModel{WorkspaceID: action.TargetWorkspaceID, ItemID: newID, Action: define.HistoryActionCreated, Field: "", OldValue: "", NewValue: trigger.Title}); err != nil {
-		return false, false, "", err
+	now := time.Now().Unix()
+	var completedAt int64
+	if copyChild {
+		if sourceVersion := cast.ToInt(trigger.Fields["version"]); sourceVersion > 0 {
+			_, versionErr := lockVersionForWorkspace(tx, execution.AdminID, execution.WorkspaceID, sourceVersion)
+			if versionErr == nil {
+				versionID = sourceVersion
+			} else if !errors.Is(versionErr, ErrVersionNotFound) {
+				return false, false, "", versionErr
+			}
+		}
+		completedAt, err = initialCompletionTime(execution.AdminID, execution.WorkspaceID, define.TypeKeyRequirement, statusID, now)
+		if err != nil {
+			return false, false, "", err
+		}
 	}
-	if err = recordSLACreatedTx(tx, execution.AdminID, action.TargetWorkspaceID, newID, "automation"); err != nil {
-		return false, false, "", err
+	const insert = `INSERT INTO requirements(admin_id,workspace_id,parent_id,title,description,type,priority,status_id,
+		assignee_ids,version_id,planned_start_date,planned_end_date,created_by,created_at,updated_at,category_id,completed_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15,$16) RETURNING id`
+	for _, group := range groups {
+		rows, err := msql.RawValues(define.Postgres, insert, tx,
+			execution.AdminID, action.TargetWorkspaceID, parentID, trigger.Title, trigger.Description, trigger.Type, priorityID, statusID,
+			pq.Array(group), versionID, cast.ToInt64(trigger.Fields["planned_start_date"]), cast.ToInt64(trigger.Fields["planned_end_date"]), execution.CreatorID, now, categoryId, completedAt)
+		if err != nil {
+			logs.Error("sql:%s, err:%s", insert, err.Error())
+			return false, false, "", err
+		}
+		newID := cast.ToInt(rows[0]["id"])
+		if err = copyAutomationCustomFieldsTx(tx, execution, trigger, action.TargetWorkspaceID, newID); err != nil {
+			return false, false, "", err
+		}
+		if err = createAutomationHistoryTx(tx, execution, automationHistoryModel{WorkspaceID: action.TargetWorkspaceID, ItemID: newID, Action: define.HistoryActionCreated, Field: "", OldValue: "", NewValue: trigger.Title}); err != nil {
+			return false, false, "", err
+		}
+		if err = recordSLACreatedTx(tx, execution.AdminID, action.TargetWorkspaceID, newID, "automation"); err != nil {
+			return false, false, "", err
+		}
+	}
+	if versionID != nil {
+		if err = RecalcVersionCounts(tx, execution.AdminID, cast.ToInt(versionID)); err != nil {
+			return false, false, "", err
+		}
 	}
 	return true, false, "", nil
 }
 
-func automationChildCategoryTx(tx *sql.Tx, adminId, workspaceId, parentId int) (int, error) {
+func automationShouldBackfillAssigneeChildren(trigger AutomationTrigger, action AutomationAction) bool {
+	return action.Type == "create_child_requirement" && action.ChildMode == "copy" &&
+		trigger.Object == define.TypeKeyRequirement && trigger.Event == "field" &&
+		trigger.FieldKey == "assignee" && trigger.FieldChange == "any"
+}
+
+// 调用方持有需求树锁。用创建历史的处理人快照识别归属，子需求转派后仍能识别原处理人。
+func automationAssigneesWithoutChildTx(tx *sql.Tx, execution *automationExecution, parentID int, assigneeIDs []int) ([]int, error) {
+	const query = `SELECT candidate.id FROM unnest($1::integer[]) WITH ORDINALITY AS candidate(id, ord)
+		WHERE NOT EXISTS (
+			SELECT 1 FROM ` + define.TableRequirements + ` child
+			JOIN ` + define.TableRequirementHistories + ` history ON history.admin_id=child.admin_id
+				AND history.workspace_id=child.workspace_id AND history.requirement_id=child.id
+			WHERE child.admin_id=$2 AND child.workspace_id=$3 AND child.parent_id=$4
+				AND child.type=$5 AND child.deleted_at=0 AND history.automation_rule_id=$6
+				AND history.action=$7 AND history.source=$8
+				AND history.processing_snapshot->'assignee_ids'=to_jsonb(ARRAY[candidate.id])
+		) ORDER BY candidate.ord`
+	rows, err := msql.RawValues(define.Postgres, query, tx, pq.Array(assigneeIDs), execution.AdminID, execution.WorkspaceID, parentID,
+		define.TypeKeyRequirement, execution.RuleID, define.HistoryActionCreated, define.SourceAutomation)
+	if err != nil {
+		logs.Error("sql:%s, err:%s", query, err.Error())
+		return nil, err
+	}
+	missing := make([]int, 0, len(rows))
+	for _, row := range rows {
+		missing = append(missing, cast.ToInt(row["id"]))
+	}
+	return missing, nil
+}
+
+func automationCopyAssigneeGroups(assignees []int, copyChild bool) [][]int {
+	if !copyChild {
+		return [][]int{assignees}
+	}
+	groups := make([][]int, 0, len(assignees))
+	seen := make(map[int]bool, len(assignees))
+	for _, id := range assignees {
+		if !seen[id] {
+			groups = append(groups, []int{id})
+			seen[id] = true
+		}
+	}
+	return groups
+}
+
+func automationRequirementPlacementTx(tx *sql.Tx, adminId, workspaceId, parentId, defaultPriorityId int) (int, int, error) {
 	if parentId == 0 {
-		return 0, nil
+		return 0, defaultPriorityId, nil
 	}
 	if err := lockRequirementHierarchyTx(tx, adminId, workspaceId); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return requirementParentCategoryTx(tx, adminId, workspaceId, parentId)
+	return requirementParentCategoryAndPriorityTx(tx, adminId, workspaceId, parentId)
 }
 
 // copyAutomationCustomFieldsTx copies fields supported by the target workspace by stable field key.
@@ -861,7 +1002,8 @@ func copyAutomationCustomFieldsTx(tx *sql.Tx, execution *automationExecution, tr
 		if automationBuiltInColumn(key) != "" || oneOf(key, "id", "status", "created_at", "created_by", "updated_at") {
 			continue
 		}
-		fields, err := msql.RawValues(define.Postgres, `SELECT target.id,target.key,target.name,target.field_type,target.is_required,target.sort_order,target.is_enabled,target.config_json FROM workspace_custom_fields source JOIN workspace_custom_fields target
+		fields, err := msql.RawValues(define.Postgres, `SELECT target.id,target.key,target.name,target.field_type,target.is_required,target.sort_order,target.is_enabled,target.config_json,
+			target.edit_scope,array_to_json(target.edit_role_ids)::text AS edit_role_ids FROM workspace_custom_fields source JOIN workspace_custom_fields target
 			ON target.admin_id=source.admin_id AND target.workspace_id=$3 AND target.type_key=source.type_key
 			AND target.key=source.key AND target.field_type=source.field_type
 			WHERE source.admin_id=$1 AND source.workspace_id=$2 AND source.type_key=$4 AND source.key=$5 AND target.is_enabled=1`, tx,
@@ -1293,8 +1435,10 @@ func automationDefaultsTx(tx *sql.Tx, adminID, workspaceID int, itemType string)
 	if err != nil || len(rows) == 0 {
 		return 0, 0, err
 	}
-	priorityRows, err := msql.RawValues(define.Postgres, `SELECT id FROM workspace_priorities WHERE admin_id=$1 AND workspace_id=$2 AND type_key=$3 ORDER BY is_default DESC,sort_order ASC,id ASC LIMIT 1`, tx, adminID, workspaceID, itemType)
+	const priorityQuery = `SELECT id FROM ` + define.TableWorkItemPriorities + ` WHERE admin_id=$1 AND workspace_id=$2 AND type_key=$3 AND is_default=1 LIMIT 1`
+	priorityRows, err := msql.RawValues(define.Postgres, priorityQuery, tx, adminID, workspaceID, itemType)
 	if err != nil {
+		logs.Error("sql:%s, err:%s", priorityQuery, err.Error())
 		return 0, 0, err
 	}
 	priorityID := 0

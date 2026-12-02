@@ -47,6 +47,7 @@ type listRequirementsQuery struct {
 	Search               string `form:"search"`
 	TitleSearch          string `form:"title_search"`
 	ExcludeDescendantsOf string `form:"exclude_descendants_of"`
+	ExcludeAncestorsOf   string `form:"exclude_ancestors_of"`
 	PlanningId           string `form:"planning_id"`
 	ViewId               string `form:"view_id"`
 	SearchFilters        string `form:"search_filters"`
@@ -362,6 +363,14 @@ func listRequirements(c *gin.Context, contextType string) {
 			return
 		}
 	}
+	var excludeAncestorsOf int
+	if query.ExcludeAncestorsOf != "" {
+		excludeAncestorsOf, err = strconv.Atoi(query.ExcludeAncestorsOf)
+		if err != nil || excludeAncestorsOf <= 0 {
+			abortBadRequest(c, lib_i18n.Show(lang, define.MsgParamInvalid), `requirement.list.exclude_ancestors_of`, errors.New(`exclude_ancestors_of must be a positive integer`))
+			return
+		}
+	}
 	assigneeIdsText := query.AssigneeIds
 	if assigneeIdsText == `` {
 		assigneeIdsText = query.AssigneeId
@@ -459,6 +468,7 @@ func listRequirements(c *gin.Context, contextType string) {
 		SearchFilters:        searchFilters,
 		Timezone:             timezone,
 		ExcludeDescendantsOf: cast.ToInt(query.ExcludeDescendantsOf),
+		ExcludeAncestorsOf:   excludeAncestorsOf,
 		PlanningId:           cast.ToInt(query.PlanningId),
 		SortField:            query.SortField,
 		SortDirection:        query.SortDirection,
@@ -945,6 +955,7 @@ type updateRequirementRequest struct {
 	Priority           json.RawMessage         `json:"priority"`
 	StatusId           *int                    `json:"status_id"`
 	ParentId           *int                    `json:"parent_id"`
+	LinkAsChild        bool                    `json:"link_as_child"`
 	AssigneeIds        *requirementAssigneeIDs `json:"assignee_ids"`
 	ResponsibleIds     *requirementAssigneeIDs `json:"responsible_ids"`
 	VersionId          *int                    `json:"version_id"`
@@ -1023,7 +1034,7 @@ func UpdateRequirement(c *gin.Context) {
 		return
 	}
 
-	model := business.UpdateRequirementModel{AdminId: adminId, UserId: userId, WorkspaceId: wsId, ItemId: reqId, Title: req.Title, Description: req.Description, DescriptionMode: req.DescriptionMode, SeverityId: severityId, StatusId: req.StatusId, ParentId: req.ParentId, VersionId: req.VersionId, PlannedStartDate: req.PlannedStartDate, PlannedEndDate: req.PlannedEndDate, EstimatedWorkHours: req.EstimatedWorkHours, CustomFields: business.CustomFieldValues(req.CustomFields), ImageFileIds: req.ImageFileIds}
+	model := business.UpdateRequirementModel{AdminId: adminId, UserId: userId, WorkspaceId: wsId, ItemId: reqId, Title: req.Title, Description: req.Description, DescriptionMode: req.DescriptionMode, SeverityId: severityId, StatusId: req.StatusId, ParentId: req.ParentId, LinkAsChild: req.LinkAsChild, VersionId: req.VersionId, PlannedStartDate: req.PlannedStartDate, PlannedEndDate: req.PlannedEndDate, EstimatedWorkHours: req.EstimatedWorkHours, CustomFields: business.CustomFieldValues(req.CustomFields), ImageFileIds: req.ImageFileIds}
 	if priorityProvided {
 		model.Priority = &priorityInt
 	}
@@ -1036,6 +1047,14 @@ func UpdateRequirement(c *gin.Context) {
 		model.ResponsibleIds = &ids
 	}
 	if err = business.UpdateRequirement(model); err != nil {
+		if errors.Is(err, business.ErrRequirementChildLinkWorkspace) {
+			abortBadRequest(c, lib_i18n.Show(lang, define.MsgRequirementChildLinkWorkspace), `requirement.update.link_as_child`, err)
+			return
+		}
+		if errors.Is(err, business.ErrRequirementChildAlreadyLinked) {
+			abortConflict(c, lib_i18n.Show(lang, define.MsgRequirementChildAlreadyLinked))
+			return
+		}
 		if errors.Is(err, business.ErrFieldEditForbidden) {
 			abortForbidden(c, lib_i18n.Show(lang, define.MsgForbidden))
 			return
@@ -1099,6 +1118,56 @@ func UpdateRequirement(c *gin.Context) {
 }
 
 const maxRequirementBatchSize = 500
+
+type linkChildRequirementsRequest struct {
+	Ids []int `json:"ids" binding:"required"`
+}
+
+// LinkChildRequirements 批量把已有需求关联为当前需求的子需求。
+func LinkChildRequirements(c *gin.Context) {
+	lang := lib_i18n.GetLang(c)
+	const stage = "requirement.link_children"
+	wsId, err := positiveParam(c, "wsId")
+	if err != nil {
+		abortBadRequest(c, lib_i18n.Show(lang, define.MsgParamInvalid), stage, err)
+		return
+	}
+	parentId, err := positiveParam(c, "reqId")
+	if err != nil {
+		abortBadRequest(c, lib_i18n.Show(lang, define.MsgParamInvalid), stage, err)
+		return
+	}
+	var req linkChildRequirementsRequest
+	if err = c.ShouldBindJSON(&req); err != nil {
+		abortBadRequest(c, lib_i18n.Show(lang, define.MsgParamInvalid), stage, err)
+		return
+	}
+	ids, err := normalizeRequirementBatchIds(req.Ids)
+	if err != nil || len(req.Ids) > maxRequirementBatchSize || len(ids) == 0 {
+		abortBadRequest(c, lib_i18n.Show(lang, define.MsgParamInvalid), stage, errors.New("expected 1 to 500 positive requirement IDs"))
+		return
+	}
+	err = business.LinkChildRequirements(business.LinkChildRequirementsModel{
+		AdminId: c.GetInt("adminId"), UserId: c.GetInt("userId"),
+		WorkspaceId: wsId, ParentId: parentId, ChildIds: ids,
+	})
+	switch {
+	case err == nil:
+		c.JSON(http.StatusOK, define.Response{Code: define.CodeSuccess, Message: lib_i18n.Show(lang, define.MsgSuccess)})
+	case errors.Is(err, business.ErrFieldEditForbidden):
+		abortForbidden(c, lib_i18n.Show(lang, define.MsgForbidden))
+	case errors.Is(err, business.ErrRequirementNotFound):
+		abortNotFound(c, lib_i18n.Show(lang, define.MsgRequirementNotFound))
+	case errors.Is(err, business.ErrRequirementChildLinkWorkspace):
+		abortBadRequest(c, lib_i18n.Show(lang, define.MsgRequirementChildLinkWorkspace), stage, err)
+	case errors.Is(err, business.ErrRequirementChildAlreadyLinked):
+		abortConflict(c, lib_i18n.Show(lang, define.MsgRequirementChildAlreadyLinked))
+	case errors.Is(err, business.ErrRequirementRelationInvalid):
+		abortBadRequest(c, lib_i18n.Show(lang, define.MsgRequirementRelationInvalid), stage, err)
+	default:
+		abortInternal(c, lib_i18n.Show(lang, define.MsgError), stage, err)
+	}
+}
 
 type batchDeleteRequirementsRequest struct {
 	Ids []int `json:"ids" binding:"required"`

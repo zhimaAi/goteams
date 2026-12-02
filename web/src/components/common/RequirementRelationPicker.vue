@@ -23,118 +23,263 @@
     :footer="multiple && !readonly ? undefined : null"
     :ok-text="$t('common_confirm')"
     :cancel-text="$t('common_cancel')"
-    :width="720"
+    :width="isChildPicker ? 'min(1080px, calc(100vw - 32px))' : 720"
+    :confirm-loading="saving"
+    :ok-button-props="
+      isChildPicker ? { disabled: !selectedChildren.size } : undefined
+    "
+    :cancel-button-props="{ disabled: saving }"
+    :closable="!saving"
+    :mask-closable="!saving"
+    :keyboard="!saving"
     :z-index="1100"
     destroy-on-close
     @ok="confirmMultiple"
     @cancel="handleCancel"
   >
-    <div class="picker-panel">
-      <div class="picker-filters">
-        <a-input-search
-          v-model:value="search"
-          :placeholder="$t('requirement_searchRequirement')"
-          allow-clear
-          class="search-input"
-          @search="applyFilters"
-        />
-        <a-select
-          v-model:value="status"
-          :placeholder="$t('requirement_filterStatus')"
-          allow-clear
-          :options="statusOptions"
-          popup-class-name="relation-picker-dropdown"
-          @change="applyFilters"
-        />
-        <a-select
-          v-model:value="priority"
-          :placeholder="$t('workspace_priority')"
-          allow-clear
-          :options="priorityOptions"
-          popup-class-name="relation-picker-dropdown"
-          @change="applyFilters"
-        />
-        <a-select
-          v-model:value="assigneeId"
-          :placeholder="$t('requirement_filterAssignee')"
-          allow-clear
-          :options="memberOptions"
-          popup-class-name="relation-picker-dropdown"
-          @change="applyFilters"
-        />
-        <a-select
-          v-model:value="versionId"
-          :placeholder="$t('requirement_filterVersion')"
-          allow-clear
-          :options="versionOptions"
-          popup-class-name="relation-picker-dropdown"
-          @change="applyFilters"
-        />
-        <a-tooltip :title="$t('common_reset')">
-          <a-button class="reset-button" @click="resetFilters"
-            ><ReloadOutlined
-          /></a-button>
-        </a-tooltip>
-      </div>
+    <div class="picker-panel" :class="{ 'child-picker': isChildPicker }">
+      <div class="picker-candidates">
+        <div class="picker-filters" :class="{ 'child-filters': isChildPicker }">
+          <a-input-search
+            v-model:value="search"
+            :placeholder="$t('requirement_searchRequirement')"
+            allow-clear
+            class="search-input"
+            @search="applyFilters"
+          />
+          <a-select
+            v-model:value="status"
+            :placeholder="$t('requirement_filterStatus')"
+            allow-clear
+            :options="statusOptions"
+            popup-class-name="relation-picker-dropdown"
+            @change="applyFilters"
+          />
+          <a-select
+            v-if="!isChildPicker"
+            v-model:value="priority"
+            :placeholder="$t('workspace_priority')"
+            allow-clear
+            :options="priorityOptions"
+            popup-class-name="relation-picker-dropdown"
+            @change="applyFilters"
+          />
+          <a-select
+            v-model:value="assigneeId"
+            :placeholder="$t('requirement_filterAssignee')"
+            allow-clear
+            :options="memberOptions"
+            popup-class-name="relation-picker-dropdown"
+            @change="applyFilters"
+          />
+          <a-select
+            v-if="!isChildPicker"
+            v-model:value="versionId"
+            :placeholder="$t('requirement_filterVersion')"
+            allow-clear
+            :options="versionOptions"
+            popup-class-name="relation-picker-dropdown"
+            @change="applyFilters"
+          />
+          <a-tooltip v-if="!isChildPicker" :title="$t('common_reset')">
+            <a-button class="reset-button" @click="resetFilters"
+              ><ReloadOutlined
+            /></a-button>
+          </a-tooltip>
+        </div>
 
-      <a-spin :spinning="loading">
-        <div class="requirement-list">
-          <button
-            v-for="item in list"
-            :key="item.id"
-            type="button"
-            class="requirement-row"
-            :class="{
-              selected: String(item.id) === String(modelValue),
-              'final-status-row': isFinalStatus(item),
-              'readonly-row': readonly,
-            }"
-            @click="selectRequirement(item)"
-          >
-            <span class="requirement-id">#{{ item.id }}</span>
-            <WorkItemTypePill :type="item.type" :ws-id="wsId" />
-            <!-- Clicking the title opens the work item in a new tab instead of toggling the selection.
-                 A span (not an <a>) because the row itself is a <button> and links may not nest inside it. -->
-            <span
-              class="requirement-title"
-              :title="$t('planning_openInNewTab')"
-              @click.stop="openDetail(item)"
-              >{{ item.title }}</span
-            >
-            <StatusPill :text="item.status_name" :color="item.status_color" />
-            <PriorityPill
-              :priority="item.priority"
-              :label="item.priority_name"
-              :color="item.priority_color"
-            />
-            <span class="requirement-meta">{{ item.version_name || "-" }}</span>
-            <span class="requirement-meta"
-              ><AssigneeCell
-                :ids="item.assignee_ids"
-                :names="item.assignee_names"
-                :avatars="item.assignee_avatars"
-                :usernames="item.assignee_usernames"
-            /></span>
-            <CheckOutlined v-if="isSelected(item)" class="selected-icon" />
-          </button>
-          <a-empty
-            v-if="!loading && !list.length"
-            :description="$t('requirement_noMatchingRequirements')"
-            :image="simpleImage"
+        <div v-if="isChildPicker" class="child-extra-filters">
+          <a-select
+            v-model:value="priority"
+            :placeholder="$t('workspace_priority')"
+            :options="priorityOptions"
+            popup-class-name="relation-picker-dropdown"
+            allow-clear
+            @change="applyFilters"
+          />
+          <a-select
+            v-model:value="versionId"
+            :placeholder="$t('requirement_filterVersion')"
+            :options="versionOptions"
+            popup-class-name="relation-picker-dropdown"
+            allow-clear
+            @change="applyFilters"
           />
         </div>
-      </a-spin>
+        <a-spin v-if="isChildPicker" :spinning="loading">
+          <div class="child-table-scroll">
+            <table class="child-table">
+              <thead>
+                <tr>
+                  <th scope="col">
+                    <a-checkbox
+                      :checked="allOnPageSelected"
+                      :indeterminate="someOnPageSelected && !allOnPageSelected"
+                      :disabled="saving || loading || !list.length"
+                      :aria-label="$t('requirement_selectPage')"
+                      @change="selectChildPage($event.target.checked)"
+                    />
+                  </th>
+                  <th scope="col">ID</th>
+                  <th scope="col">{{ $t("workspace_workItemTitle") }}</th>
+                  <th scope="col">{{ $t("workspace_status") }}</th>
+                  <th scope="col">{{ $t("workspace_priority") }}</th>
+                  <th scope="col">{{ $t("requirement_version") }}</th>
+                  <th scope="col">{{ $t("workspace_assignee") }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="item in list"
+                  :key="item.id"
+                  :class="{ selected: isSelected(item) }"
+                >
+                  <td>
+                    <a-checkbox
+                      :checked="isSelected(item)"
+                      :disabled="saving || loading"
+                      :aria-label="item.title"
+                      @change="setChildSelected(item, $event.target.checked)"
+                    />
+                  </td>
+                  <td>{{ item.id }}</td>
+                  <td>
+                    <div class="child-title">
+                      <WorkItemTypePill :type="item.type" :ws-id="wsId" />
+                      <a-button
+                        type="link"
+                        :title="item.title"
+                        @click="openDetail(item)"
+                        >{{ item.title }}</a-button
+                      >
+                    </div>
+                  </td>
+                  <td>
+                    <StatusPill
+                      :text="item.status_name"
+                      :color="item.status_color"
+                    />
+                  </td>
+                  <td>
+                    <PriorityPill
+                      :priority="item.priority"
+                      :label="item.priority_name"
+                      :color="item.priority_color"
+                    />
+                  </td>
+                  <td>{{ item.version_name || "-" }}</td>
+                  <td>
+                    <AssigneeCell
+                      :ids="item.assignee_ids"
+                      :names="item.assignee_names"
+                      :avatars="item.assignee_avatars"
+                      :usernames="item.assignee_usernames"
+                    />
+                  </td>
+                </tr>
+                <tr v-if="!loading && !list.length">
+                  <td colspan="7">
+                    <a-empty
+                      :description="$t('requirement_noMatchingRequirements')"
+                      :image="simpleImage"
+                    />
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </a-spin>
+        <a-spin v-else :spinning="loading">
+          <div class="requirement-list">
+            <button
+              v-for="item in list"
+              :key="item.id"
+              type="button"
+              class="requirement-row"
+              :class="{
+                selected: String(item.id) === String(modelValue),
+                'final-status-row': isFinalStatus(item),
+                'readonly-row': readonly,
+              }"
+              @click="selectRequirement(item)"
+            >
+              <span class="requirement-id">#{{ item.id }}</span>
+              <WorkItemTypePill :type="item.type" :ws-id="wsId" />
+              <!-- Clicking the title opens the work item in a new tab instead of toggling the selection.
+                 A span (not an <a>) because the row itself is a <button> and links may not nest inside it. -->
+              <span
+                class="requirement-title"
+                :title="$t('planning_openInNewTab')"
+                @click.stop="openDetail(item)"
+                >{{ item.title }}</span
+              >
+              <StatusPill :text="item.status_name" :color="item.status_color" />
+              <PriorityPill
+                :priority="item.priority"
+                :label="item.priority_name"
+                :color="item.priority_color"
+              />
+              <span class="requirement-meta">{{
+                item.version_name || "-"
+              }}</span>
+              <span class="requirement-meta"
+                ><AssigneeCell
+                  :ids="item.assignee_ids"
+                  :names="item.assignee_names"
+                  :avatars="item.assignee_avatars"
+                  :usernames="item.assignee_usernames"
+              /></span>
+              <CheckOutlined v-if="isSelected(item)" class="selected-icon" />
+            </button>
+            <a-empty
+              v-if="!loading && !list.length"
+              :description="$t('requirement_noMatchingRequirements')"
+              :image="simpleImage"
+            />
+          </div>
+        </a-spin>
 
-      <a-pagination
-        v-if="total > pageSize"
-        :current="page"
-        :page-size="pageSize"
-        :total="total"
-        :show-size-changer="false"
-        size="small"
-        class="picker-pagination"
-        @change="changePage"
-      />
+        <div class="picker-footer">
+          <span v-if="isChildPicker">{{
+            $t("requirement_candidateCount", { count: total })
+          }}</span>
+          <a-pagination
+            v-if="total > pageSize"
+            :current="page"
+            :page-size="pageSize"
+            :total="total"
+            :show-size-changer="false"
+            size="small"
+            @change="changePage"
+          />
+        </div>
+      </div>
+      <aside v-if="isChildPicker" class="child-selection">
+        <a-empty
+          v-if="!selectedChildren.size"
+          :image="simpleImage"
+          :description="$t('requirement_pickChildren')"
+        />
+        <template v-else>
+          <h3>
+            {{ $t("workspace_batchSelected", { n: selectedChildren.size }) }}
+          </h3>
+          <ul>
+            <li v-for="item in selectedChildren.values()" :key="item.id">
+              <span :title="item.title">#{{ item.id }} {{ item.title }}</span>
+              <a-button
+                type="text"
+                size="small"
+                :disabled="saving"
+                :aria-label="$t('common_remove') + ' ' + item.title"
+                @click="setChildSelected(item, false)"
+              >
+                <CloseOutlined />
+              </a-button>
+            </li>
+          </ul>
+        </template>
+      </aside>
     </div>
   </a-modal>
 </template>
@@ -170,6 +315,8 @@ const props = defineProps({
   mode: { type: String, default: "related" },
   // Multi-select mode: modelValue is an id array; OK/Cancel appear at the bottom (used by planning relations).
   multiple: { type: Boolean, default: false },
+  confirmSelection: { type: Function, default: undefined },
+  saving: { type: Boolean, default: false },
   // Selectable work-item types; defaults to requirement only, preserving existing caller behavior.
   types: { type: Array, default: () => ["requirement"] },
   // Open the dialog on mount; do not render a trigger button.
@@ -197,6 +344,8 @@ function openDetail(item) {
 
 // The pending selection set in multi-select mode.
 const selectedIds = ref([]);
+const selectedChildren = ref(new Map());
+const isChildPicker = computed(() => props.mode === "child");
 
 const open = ref(false);
 const loading = ref(false);
@@ -215,6 +364,11 @@ const statuses = ref([]);
 const priorities = ref([]);
 const finalStatusIds = ref([]);
 const selectedItem = ref(null);
+const allOnPageSelected = computed(
+  () => list.value.length > 0 && list.value.every(isSelected),
+);
+const someOnPageSelected = computed(() => list.value.some(isSelected));
+let requestSequence = 0;
 
 const selectedText = computed(() => {
   if (!props.modelValue)
@@ -226,9 +380,11 @@ const selectedText = computed(() => {
   );
 });
 const pickerTitle = computed(() =>
-  props.mode === "parent"
-    ? $t("requirement_selectParentRequirement")
-    : $t("requirement_selectRelatedRequirement"),
+  isChildPicker.value
+    ? $t("requirement_linkRequirement")
+    : props.mode === "parent"
+      ? $t("requirement_selectParentRequirement")
+      : $t("requirement_selectRelatedRequirement"),
 );
 const clearTitle = computed(() =>
   props.mode === "parent"
@@ -280,19 +436,23 @@ function isFinalStatus(item) {
 }
 
 async function loadRequirements() {
+  const request = ++requestSequence;
   loading.value = true;
   try {
     const params = {
       page: page.value,
       size: pageSize,
-      root_only: 0,
+      root_only: props.mode === "child" ? 1 : 0,
     };
     // Send type for a single type; leave empty for multiple types so the backend returns requirement+defect by default.
     if (props.types.length === 1) {
       params.type = props.types[0];
     }
-    if (props.mode === "parent") {
-      if (props.excludeId) params.exclude_descendants_of = props.excludeId;
+    if (props.mode === "parent" || props.mode === "child") {
+      if (props.excludeId) {
+        if (isChildPicker.value) params.exclude_ancestors_of = props.excludeId;
+        else params.exclude_descendants_of = props.excludeId;
+      }
       if (props.categoryId !== undefined) {
         params.category_id = Number(props.categoryId) || 0;
         params.category_exact = 1;
@@ -306,6 +466,7 @@ async function loadRequirements() {
     // linked mode: narrow results to work items related to this planning; filtering and pagination still handled by the backend.
     if (Number(props.planningId) > 0) params.planning_id = props.planningId;
     const result = await listRequirements(props.wsId, params);
+    if (request !== requestSequence) return;
     list.value = (result?.list || []).filter(
       (item) => String(item.id) !== String(props.excludeId || ""),
     );
@@ -319,10 +480,11 @@ async function loadRequirements() {
           : 0),
     );
   } catch {
+    if (request !== requestSequence) return;
     list.value = [];
     total.value = 0;
   } finally {
-    loading.value = false;
+    if (request === requestSequence) loading.value = false;
   }
 }
 
@@ -346,10 +508,22 @@ function changePage(value) {
 }
 
 function isSelected(item) {
+  if (isChildPicker.value) return selectedChildren.value.has(Number(item.id));
   if (props.multiple) {
     return selectedIds.value.some((id) => String(id) === String(item.id));
   }
   return String(item.id) === String(props.modelValue);
+}
+
+function setChildSelected(item, checked) {
+  if (props.saving) return;
+  const id = Number(item.id);
+  if (checked) selectedChildren.value.set(id, item);
+  else selectedChildren.value.delete(id);
+}
+
+function selectChildPage(checked) {
+  for (const item of list.value) setChildSelected(item, checked);
 }
 
 function selectRequirement(item) {
@@ -370,7 +544,15 @@ function selectRequirement(item) {
   open.value = false;
 }
 
-function confirmMultiple() {
+async function confirmMultiple() {
+  if (isChildPicker.value) {
+    if (props.saving || !selectedChildren.value.size) return;
+    if (!(await props.confirmSelection?.([...selectedChildren.value.values()])))
+      return;
+    open.value = false;
+    emit("close");
+    return;
+  }
   emit("update:modelValue", [...selectedIds.value]);
   emit("change", [...selectedIds.value]);
   open.value = false;
@@ -378,6 +560,8 @@ function confirmMultiple() {
 }
 
 function handleCancel() {
+  if (props.saving) return;
+  if (isChildPicker.value) selectedChildren.value.clear();
   open.value = false;
   emit("close");
 }
@@ -406,6 +590,8 @@ onMounted(() => {
 watch(
   () => props.wsId,
   () => {
+    requestSequence += 1;
+    loading.value = false;
     search.value = "";
     status.value = undefined;
     priority.value = undefined;
@@ -415,6 +601,7 @@ watch(
     list.value = [];
     total.value = 0;
     selectedItem.value = null;
+    selectedChildren.value.clear();
   },
 );
 
@@ -556,16 +743,136 @@ watch(
 .selected-icon {
   color: #1677ff;
 }
-.picker-pagination {
+.picker-footer {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 12px;
+}
+.picker-footer:not(:empty) {
   margin-top: 12px;
+}
+.child-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(200px, 27%);
+  gap: 16px;
+}
+.child-picker .picker-candidates {
+  min-width: 0;
+}
+.child-filters {
+  grid-template-columns: minmax(160px, 1.5fr) repeat(2, minmax(110px, 1fr));
+}
+.child-extra-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.child-extra-filters :deep(.ant-select) {
+  min-width: 128px;
+}
+.child-table-scroll {
+  max-height: min(480px, 53vh);
+  overflow: auto;
+}
+.child-table {
+  width: 100%;
+  min-width: 660px;
+  border-collapse: separate;
+  border-spacing: 0;
+  text-align: left;
+}
+.child-table th,
+.child-table td {
+  padding: 10px 8px;
+  border-bottom: 1px solid var(--app-border);
+}
+.child-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  color: var(--app-text-secondary);
+  background: var(--app-surface-muted);
+  white-space: nowrap;
+}
+.child-table th:nth-child(3) {
+  width: 44%;
+}
+.child-table tr.selected {
+  background: color-mix(in srgb, #1677ff 8%, var(--app-surface));
+}
+.child-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.child-title :deep(.ant-btn) {
+  max-width: 245px;
+  overflow: hidden;
+  padding-inline: 0;
+  color: var(--app-text);
+  text-overflow: ellipsis;
+}
+.child-title :deep(.ant-btn:hover) {
+  color: var(--ant-color-primary, #1677ff);
+}
+.child-picker .picker-footer > span {
+  margin-inline-end: auto;
+  color: var(--app-text-secondary);
+}
+.child-selection {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: min(570px, 64vh);
+  padding: 12px;
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  background: var(--app-surface-muted);
+}
+.child-selection :deep(.ant-empty) {
+  margin: auto;
+  padding-block: 16px;
+}
+.child-selection h3 {
+  margin-bottom: 8px;
+  font-size: 14px;
+}
+.child-selection ul {
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+.child-selection li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding-block: 6px;
+  border-bottom: 1px solid var(--app-border);
+}
+.child-selection li span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 :global(.relation-picker-dropdown) {
   z-index: 1200 !important;
 }
 
 @media (max-width: 760px) {
+  .child-picker {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .child-selection {
+    max-height: 150px;
+    min-height: 72px;
+  }
+  .child-table-scroll {
+    max-height: min(310px, 40vh);
+  }
   .picker-filters {
     grid-template-columns: 1fr 1fr;
   }

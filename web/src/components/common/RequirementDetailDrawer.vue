@@ -25,6 +25,8 @@ const props = defineProps({
   workLogEditorToken: { type: Number, default: 0 },
   workLogEditorRequirementId: { type: [String, Number], default: "" },
   initialTab: { type: String, default: "" },
+  initialFeedbackTab: { type: String, default: "" },
+  navigationToken: { type: Number, default: 0 },
   // keepAlive：收起抽屉只隐藏，保留已加载内容与当前页签；再次展开直接显示，
   // 不重新请求也不跳回默认页签。产出文档页的「任务详情」按钮用它承载。
   keepAlive: { type: Boolean, default: false },

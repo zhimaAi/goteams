@@ -183,13 +183,13 @@ func validateViewFilterNode(node define.ViewFilterNode, depth int, nodeCount *in
 	return nil
 }
 
-// ParseSLAFilterValue 解析进入 SLA 或具体阶段的完成结果；阶段名称不作为持久化标识。
+// ParseSLAFilterValue 解析进入 SLA 或具体阶段的计时结果；阶段名称不作为持久化标识。
 func ParseSLAFilterValue(value string) (int, string, error) {
 	if value == "entered" {
 		return 0, value, nil
 	}
 	parts := strings.Split(value, ":")
-	if len(parts) != 2 || (parts[0] != "completed_late" && parts[0] != "completed_on_time") {
+	if len(parts) != 2 || (parts[0] != "completed_late" && parts[0] != "completed_on_time" && parts[0] != "running_on_time" && parts[0] != "running_overdue") {
 		return 0, "", ErrViewFiltersInvalid
 	}
 	id, err := strconv.Atoi(parts[1])

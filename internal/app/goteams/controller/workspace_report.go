@@ -227,6 +227,9 @@ func reportRowForResponse(lang string, row business.ReportRow, dimensions []stri
 	case name == "":
 		name = lib_i18n.Show(lang, define.MsgReportUnassigned)
 	}
+	if row.CurrentAssigneeCount > 0 {
+		name = lib_i18n.Show(lang, define.MsgReportCurrentAssigneeCount, name, row.CurrentAssigneeCount)
+	}
 	result := reportRowResponse{Key: row.Key, Dimension: row.Dimension, Name: name, Count: row.Count}
 	for index, value := range row.Values {
 		label := lib_i18n.ShowStored(lang, value.Name)
@@ -498,6 +501,15 @@ func listReportItems(c *gin.Context, preview bool) {
 		if item.CountedHundredths != nil {
 			hours := float64(*item.CountedHundredths) / 100
 			countedHours = &hours
+		}
+		if item.AssigneesFromCurrent {
+			item.Assignees = lib_i18n.Show(lang, define.MsgReportCurrentAssignees, item.Assignees)
+			// 展示转换不修改快照中的姓名，明细筛选仍按原始姓名和 ID 匹配。
+			names := make([]string, len(item.CountedAssignees))
+			for index, name := range item.CountedAssignees {
+				names[index] = lib_i18n.Show(lang, define.MsgReportCurrentAssignees, name)
+			}
+			item.CountedAssignees = names
 		}
 		response = append(response, reportItemResponse{Id: item.Id, Title: item.Title, Status: status,
 			StatusChangedAt: item.StatusChangedAt, CountedHours: countedHours, CountedAssignees: item.CountedAssignees,

@@ -9,6 +9,11 @@ import (
 	"github.com/go-redis/redis/v8"
 )
 
+const (
+	MsgRequirementChildLinkWorkspace = "requirement_child_link_workspace"
+	MsgRequirementChildAlreadyLinked = "requirement_child_already_linked"
+)
+
 // AppRoot is the project root directory (set at runtime).
 var AppRoot = `./`
 
@@ -309,13 +314,15 @@ const MsgStatusTransitionFieldRequired = "workitem_status_transition_field_requi
 
 // Notification event type constants.
 const (
-	NotificationEventItemUpdated       = `item_updated`
-	NotificationEventItemAssigned      = `item_assigned`
-	NotificationEventCommentReplied    = `comment_replied`
-	NotificationEventAssigneeCommented = `assignee_commented`
-	NotificationEventMention           = `mention`
-	NotificationEventSlaOverdue        = `sla_overdue`
-	NotificationEventSlaWarning        = `sla_warning`
+	NotificationEventItemUpdated           = `item_updated`
+	NotificationEventItemAssigned          = `item_assigned`
+	NotificationEventCommentReplied        = `comment_replied`
+	NotificationEventAssigneeCommented     = `assignee_commented`
+	NotificationEventMention               = `mention`
+	NotificationEventIssueInviteCommented  = `issue_invite_commented`
+	NotificationEventSatisfactionSubmitted = `satisfaction_submitted`
+	NotificationEventSlaOverdue            = `sla_overdue`
+	NotificationEventSlaWarning            = `sla_warning`
 	// NotificationEventIssueInviteUrged is a public submitter urging the assignees of their issue.
 	NotificationEventIssueInviteUrged         = `issue_invite_urged`
 	NotificationEventWorkspaceAccessRequested = `workspace_access_requested`
