@@ -34,6 +34,7 @@ func RegRequirementRoutes(r lib_web.Route) {
 	r[http.MethodDelete][prefix+`/batch`] = wrapAction(withAnyPerm("requirement:delete", "defect:delete"), controller.BatchDeleteRequirements)
 	r[http.MethodGet][prefix+`/:reqId`] = wrapAction(withAnyPerm("requirement:view", "defect:view"), controller.GetRequirement)
 	r[http.MethodPut][prefix+`/:reqId`] = wrapAction(withWorkspaceMember(), controller.UpdateRequirement)
+	r[http.MethodPost][actionPrefix+`/children`] = wrapAction(withWorkspaceMember(), controller.LinkChildRequirements)
 	r[http.MethodPut][actionPrefix+`/category`] = wrapAction(withWorkspaceMember(), controller.AssignRequirementCategory)
 	r[http.MethodPost][prefix+`/:reqId/status-transitions`] = wrapAction(withWorkspaceMember(), controller.TransitionWorkItemStatus)
 	r[http.MethodGet][`/api/my-work`] = wrapAction(withAuth(), controller.ListMyWork)

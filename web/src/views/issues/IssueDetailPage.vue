@@ -12,6 +12,7 @@
 </template>
 <script setup>
 import { computed, reactive } from "vue";
+import { withoutNotificationTarget } from "@/utils/notificationTarget";
 import { useRoute, useRouter } from "vue-router";
 import { useAuthStore } from "@/stores/auth";
 import { useWorkItemDetail } from "@/composables/useWorkItemDetail";
@@ -50,6 +51,8 @@ const detailProps = reactive({
         ]);
   }),
   initialTab: computed(() => String(route.query.detailTab || "")),
+  initialFeedbackTab: computed(() => String(route.query.feedbackTab || "")),
+  navigationToken: computed(() => (route.query.notification === "1" ? 1 : 0)),
   workLogEditorToken: computed(() =>
     route.query.workLogEditor === "1" ? 1 : 0,
   ),
@@ -61,7 +64,7 @@ function handleEvent(event, ...args) {
     router.replace({
       name: "IssueDetail",
       params: { wsId: args[1] || wsId.value, id: args[0] },
-      query: route.query,
+      query: withoutNotificationTarget(route.query),
     });
   if (event === "close") {
     const back = safeInternalPath(String(route.query.returnTo || ""));

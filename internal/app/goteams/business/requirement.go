@@ -34,6 +34,11 @@ var (
 	ErrRequirementNotFound = errors.New("requirement not found")
 	// ErrRequirementRelationInvalid indicates the parent or associated requirement relation is invalid.
 	ErrRequirementRelationInvalid = errors.New("invalid requirement relation")
+	// ErrRequirementChildLinkWorkspace 表示工作空间不支持关联已有子需求。
+	ErrRequirementChildLinkWorkspace = errors.New("workspace does not support linking child requirements")
+	// ErrRequirementChildAlreadyLinked 表示候选需求已属于另一父需求。
+	ErrRequirementChildAlreadyLinked = errors.New("requirement already has another parent")
+	errRequirementChildLinkUnchanged = errors.New("requirement already linked to this parent")
 	// ErrRequirementAssigneesInvalid indicates that assignees are duplicated, invalid, or outside the workspace.
 	ErrRequirementAssigneesInvalid = errors.New("invalid requirement assignees")
 	// ErrDefectResponsibleInvalid 表示缺陷责任人字段或成员无效。
@@ -251,6 +256,7 @@ type ListRequirementsModel struct {
 	SearchFilters        string // Flat search-bar filter tree, ANDed with legacy params and the selected view.
 	Timezone             string // IANA timezone used to compare timestamp columns by calendar date.
 	ExcludeDescendantsOf int
+	ExcludeAncestorsOf   int
 	PlanningId           int // Only return work items already linked to this planning
 	SortField            string
 	SortDirection        string
@@ -546,6 +552,20 @@ func ListRequirements(model ListRequirementsModel) (ListRequirementsModel, error
 				WHERE child.admin_id = $1 AND child.workspace_id = $2 AND NOT child.id = ANY(descendants.path)
 			) SELECT id FROM descendants
 		)`, len(args)))
+	}
+	if model.ExcludeAncestorsOf > 0 {
+		args = append(args, model.WorkspaceId, model.ExcludeAncestorsOf)
+		// 同一需求的父级固定，用 UNION 去重可在历史数据存在环时终止递归。
+		where = append(where, fmt.Sprintf(`r.id NOT IN (
+			WITH RECURSIVE ancestors(id, parent_id) AS (
+				SELECT id, parent_id FROM `+define.TableRequirements+`
+				WHERE admin_id = $1 AND workspace_id = $%[1]d AND id = $%[2]d
+				UNION
+				SELECT parent.id, parent.parent_id FROM `+define.TableRequirements+` parent
+				JOIN ancestors ON parent.id = ancestors.parent_id
+				WHERE parent.admin_id = $1 AND parent.workspace_id = $%[1]d
+			) SELECT id FROM ancestors
+		)`, len(args)-1, len(args)))
 	}
 	// Data view scope filter: non-owner users only see what they created plus what their project
 	// role scope covers (matched on assignees). The iteration context resolves visibility through
@@ -1478,6 +1498,7 @@ type UpdateRequirementModel struct {
 	Priority           *int
 	StatusId           *int
 	ParentId           *int
+	LinkAsChild        bool
 	AssigneeIds        *[]int
 	ResponsibleIds     *[]int
 	VersionId          *int
@@ -1534,15 +1555,80 @@ func (model UpdateRequirementModel) columns() map[string]any {
 
 // UpdateRequirement 沿用现有事务、历史与通知，只更新实际提交字段。
 func UpdateRequirement(model UpdateRequirementModel) error {
-	if err := CheckWorkItemFieldEdit(CheckWorkItemFieldEditModel{AdminId: model.AdminId, UserId: model.UserId, WsId: cast.ToString(model.WorkspaceId), ItemId: model.ItemId, Fields: workItemUpdateFieldKeys(model.columns(), model.CustomFields, model.ImageFileIds)}); err != nil {
+	if model.LinkAsChild && (model.ParentId == nil || *model.ParentId <= 0) {
+		return ErrRequirementRelationInvalid
+	}
+	updates := model.columns()
+	if err := CheckWorkItemFieldEdit(CheckWorkItemFieldEditModel{AdminId: model.AdminId, UserId: model.UserId, WsId: cast.ToString(model.WorkspaceId), ItemId: model.ItemId, Fields: workItemUpdateFieldKeys(updates, model.CustomFields, model.ImageFileIds)}); err != nil {
 		return err
 	}
-	return updateRequirementWithTransaction(model.AdminId, cast.ToString(model.WorkspaceId), cast.ToString(model.ItemId), model.columns(), model.CustomFields, model.UserId, model.ImageFileIds, define.SourceUser, ``)
+	return updateRequirementWithTransaction(model.AdminId, cast.ToString(model.WorkspaceId), cast.ToString(model.ItemId), updates, model.CustomFields, model.UserId, model.ImageFileIds, define.SourceUser, ``, model.LinkAsChild)
+}
+
+// LinkChildRequirementsModel 描述在同一事务中关联的父需求与候选子需求。
+type LinkChildRequirementsModel struct {
+	AdminId     int
+	UserId      int
+	WorkspaceId int
+	ParentId    int
+	ChildIds    []int
+}
+
+// LinkChildRequirements 批量关联已有需求，任意一项失败则整批回滚。
+func LinkChildRequirements(model LinkChildRequirementsModel) error {
+	if model.ParentId <= 0 || len(model.ChildIds) == 0 {
+		return ErrRequirementRelationInvalid
+	}
+	wsId := cast.ToString(model.WorkspaceId)
+	before := make(map[int]*AutomationWorkItemSnapshot, len(model.ChildIds))
+	for _, id := range model.ChildIds {
+		if id <= 0 || id == model.ParentId {
+			return ErrRequirementRelationInvalid
+		}
+		if err := CheckWorkItemFieldEdit(CheckWorkItemFieldEditModel{AdminId: model.AdminId, UserId: model.UserId, WsId: wsId, ItemId: id, Fields: []string{`parent_id`}}); err != nil {
+			return err
+		}
+		snapshot, err := CaptureAutomationSnapshot(model.AdminId, model.WorkspaceId, id)
+		if err != nil {
+			return err
+		}
+		before[id] = snapshot
+	}
+
+	tx, err := msql.Begin(define.Postgres)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	changed := make([]int, 0, len(model.ChildIds))
+	for _, id := range model.ChildIds {
+		updates := map[string]any{`parent_id`: model.ParentId}
+		err = updateRequirement(tx, model.AdminId, wsId, cast.ToString(id), updates, nil, model.UserId, nil, define.SourceUser, ``, true)
+		if errors.Is(err, errRequirementChildLinkUnchanged) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		changed = append(changed, id)
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	for _, id := range changed {
+		enqueueWorkItemAutomation(model.AdminId, model.WorkspaceId, id, model.UserId, "update", "", before[id])
+	}
+	if len(changed) > 0 {
+		if err = InvalidateIssueInvitePublicCaches(model.AdminId, changed); err != nil {
+			logs.Error("invalidate issue invite cache after linking child requirements failed, err:%s", err.Error())
+		}
+	}
+	return nil
 }
 
 // UpdateRequirementWithSource updates a work item with an explicit source; an automation source does not trigger rules again.
 func UpdateRequirementWithSource(adminId int, wsId, reqId string, updates map[string]any, customFields map[string]any, userId int, source string) error {
-	return updateRequirementWithTransaction(adminId, wsId, reqId, updates, customFields, userId, nil, source, ``)
+	return updateRequirementWithTransaction(adminId, wsId, reqId, updates, customFields, userId, nil, source, ``, false)
 }
 
 // RestoreRequirementDescription restores the work item description to a version kept in one change record.
@@ -1572,12 +1658,12 @@ func RestoreRequirementDescription(adminId int, wsId, reqId string, historyID in
 		return ErrRequirementHistoryNotRestorable
 	}
 	updates := map[string]any{`description`: description}
-	return updateRequirementWithTransaction(adminId, wsId, reqId, updates, nil, userId, nil, define.SourceUser, define.HistoryActionRestored)
+	return updateRequirementWithTransaction(adminId, wsId, reqId, updates, nil, userId, nil, define.SourceUser, define.HistoryActionRestored, false)
 }
 
 // updateRequirementWithTransaction runs the update in a transaction. A non-empty historyAction
 // overrides the recorded change action, an empty one keeps the per-field derivation.
-func updateRequirementWithTransaction(adminId int, wsId, reqId string, updates map[string]any, customFields map[string]any, userId int, imageFileIds []int, source string, historyAction string) error {
+func updateRequirementWithTransaction(adminId int, wsId, reqId string, updates map[string]any, customFields map[string]any, userId int, imageFileIds []int, source string, historyAction string, linkAsChild bool) error {
 	var beforeSnapshot *AutomationWorkItemSnapshot
 	if source == define.SourceUser {
 		var err error
@@ -1591,7 +1677,10 @@ func updateRequirementWithTransaction(adminId int, wsId, reqId string, updates m
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err = updateRequirement(tx, adminId, wsId, reqId, updates, customFields, userId, imageFileIds, source, historyAction); err != nil {
+	if err = updateRequirement(tx, adminId, wsId, reqId, updates, customFields, userId, imageFileIds, source, historyAction, linkAsChild); err != nil {
+		if errors.Is(err, errRequirementChildLinkUnchanged) {
+			return nil
+		}
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -1607,7 +1696,7 @@ func updateRequirementWithTransaction(adminId int, wsId, reqId string, updates m
 }
 
 // updateRequirement applies the existing update flow on the supplied transaction when present.
-func updateRequirement(tx *sql.Tx, adminId int, wsId, reqId string, updates map[string]any, customFields map[string]any, userId int, imageFileIds []int, source string, historyAction string) error {
+func updateRequirement(tx *sql.Tx, adminId int, wsId, reqId string, updates map[string]any, customFields map[string]any, userId int, imageFileIds []int, source string, historyAction string, linkAsChild bool) error {
 	for field, value := range updates {
 		if text, ok := value.(string); ok {
 			updates[field] = lib_storage.StripOSSURLSignatures(text)
@@ -1684,11 +1773,40 @@ func updateRequirement(tx *sql.Tx, adminId int, wsId, reqId string, updates map[
 		}
 	}
 	if rawParentId, ok := updates[`parent_id`]; ok {
-		parentChanged = cast.ToInt(rawParentId) != cast.ToInt(oldData[`parent_id`])
+		parentId, oldParentId := cast.ToInt(rawParentId), cast.ToInt(oldData[`parent_id`])
+		if linkAsChild {
+			if oldData[`type`] != define.TypeKeyRequirement || parentId == cast.ToInt(reqId) {
+				return ErrRequirementRelationInvalid
+			}
+			const query = `SELECT workspace_type FROM ` + define.TableWorkspaces + ` WHERE admin_id = $1 AND id = $2`
+			workspace, queryErr := msql.RawValues(define.Postgres, query, tx, adminId, cast.ToInt(wsId))
+			if queryErr != nil {
+				logs.Error("sql:%s, err:%s", query, queryErr.Error())
+				return queryErr
+			}
+			if len(workspace) == 0 || workspace[0][`workspace_type`] != define.WorkspaceTypeSoftware {
+				return ErrRequirementChildLinkWorkspace
+			}
+			visible, visibleErr := CheckRequirementVisible(adminId, wsId, cast.ToString(parentId), userId)
+			if visibleErr != nil {
+				return visibleErr
+			}
+			if !visible {
+				return ErrRequirementRelationInvalid
+			}
+			// 此时已持有需求树事务锁，避免两个关联请求同时认领同一需求。
+			if oldParentId > 0 && oldParentId != parentId {
+				return ErrRequirementChildAlreadyLinked
+			}
+			if oldParentId == parentId && len(updates) == 1 && len(customFields) == 0 && len(imageFileIds) == 0 {
+				return errRequirementChildLinkUnchanged
+			}
+		}
+		parentChanged = parentId != oldParentId
 		if tx != nil {
-			err = updateRequirementParentTx(tx, adminId, wsId, cast.ToInt(reqId), cast.ToInt(rawParentId), userId)
+			err = updateRequirementParentTx(tx, adminId, wsId, cast.ToInt(reqId), parentId, userId)
 		} else {
-			err = updateRequirementParent(adminId, wsId, cast.ToInt(reqId), cast.ToInt(rawParentId), userId)
+			err = updateRequirementParent(adminId, wsId, cast.ToInt(reqId), parentId, userId)
 		}
 		if err != nil {
 			return err

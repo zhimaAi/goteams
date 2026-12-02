@@ -108,15 +108,18 @@ function insertVariable(key) {
   const input = nativeInput();
   const start = input?.selectionStart ?? props.modelValue.length;
   const end = input?.selectionEnd ?? start;
+  const before = props.modelValue.slice(0, start);
+  const tokenStart = before.endsWith("{{") ? start - 2 : start;
   const token = `{{${key}}}`;
   emit(
     "update:modelValue",
-    props.modelValue.slice(0, start) + token + props.modelValue.slice(end),
+    props.modelValue.slice(0, tokenStart) + token + props.modelValue.slice(end),
   );
   open.value = false;
   nextTick(() => {
     input?.focus();
-    input?.setSelectionRange(start + token.length, start + token.length);
+    const cursor = tokenStart + token.length;
+    input?.setSelectionRange(cursor, cursor);
   });
 }
 </script>

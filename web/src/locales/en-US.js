@@ -15,6 +15,8 @@ export default {
   issue_filter_sla_entered: "All work items entered into SLA",
   issue_filter_stage_late: "{stage}: completed late",
   issue_filter_stage_on_time: "{stage}: completed on time",
+  issue_filter_stage_running_on_time: "{stage}: incomplete, not overdue",
+  issue_filter_stage_running_overdue: "{stage}: incomplete, overdue",
   issue_filter_sla_disabled:
     "SLA is disabled in this workspace. Clear the SLA condition to search.",
   issue_filter_stage_unavailable:
@@ -1338,6 +1340,9 @@ export default {
   requirement_relatedDefects: "Related Defects",
   requirement_noRelatedDefects: "No related defects",
   requirement_linkRequirement: "Link Requirement",
+  requirement_pickChildren: "Select the requirements you want to link",
+  requirement_selectPage: "Select all requirements on this page",
+  requirement_candidateCount: "Total requirements: {count}",
   requirement_unlinkRequirement: "Unlink",
   requirement_selectRelatedRequirement: "Select Related Requirement",
   requirement_selectParentRequirement: "Select Parent Requirement",
@@ -2322,7 +2327,6 @@ export default {
   teambuddy_skip: "Skip to main content",
   home_nav_price: "Pricing",
   home_nav_download: "Download",
-  home_nav_international: "International",
   home_nav_login: "Sign In",
   home_nav_signup: "Get Started Free",
   home_nav_dashboard: "Dashboard",
@@ -2691,6 +2695,14 @@ export default {
   automation_actionCommentDesc: "Add a comment to a work item",
   automation_actionCreate: "Create Requirement",
   automation_actionCreateDesc: "Create a requirement in this project",
+  automation_actionCreateChild: "Create Child Requirement",
+  automation_actionCreateChildDesc:
+    "Create a child of the triggering requirement",
+  automation_childCreationMode: "Creation Method",
+  automation_childFixed: "Use Fixed Configuration",
+  automation_childCopy: "Copy Parent Requirement Fields",
+  automation_childOnePerAssignee:
+    "Create One Child Requirement per Valid Assignee",
   automation_actionCopy: "Copy Work Item",
   automation_actionCopyDesc: "Copy to a target project",
   automation_actionWebhook: "Webhook",
@@ -4148,6 +4160,10 @@ export default {
   notification_workItemChanges: "Work item changes",
   notification_urges: "Urges",
   notification_comments: "Comments",
+  notification_satisfaction: "Satisfaction ratings",
+  notification_issueInviteCommented: "A customer added a message to this issue",
+  notification_satisfactionSubmitted:
+    "A customer submitted a satisfaction rating",
   notification_warnings: "Warning notifications",
   notification_sla: "SLA notifications",
   notification_workspaceAccess: "Project access",

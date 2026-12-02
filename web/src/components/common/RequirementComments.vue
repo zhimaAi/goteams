@@ -1,5 +1,6 @@
 <template>
   <section
+    ref="commentSection"
     class="comment-section"
     :class="{
       'has-comment-input': canEdit && !descriptionEditing && isCommentFeedback,
@@ -349,7 +350,7 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch, onBeforeUnmount } from "vue";
+import { computed, reactive, ref, watch, nextTick, onBeforeUnmount } from "vue";
 import { Empty, message, Modal } from "ant-design-vue";
 import { useI18n } from "vue-i18n";
 import {
@@ -386,6 +387,9 @@ const props = defineProps({
   inviteFiller: { type: Boolean, default: false },
   showSatisfaction: { type: Boolean, default: false },
   showUrgeRecords: { type: Boolean, default: false },
+  initialFeedbackTab: { type: String, default: "" },
+  navigationToken: { type: Number, default: 0 },
+  navigationReady: { type: Boolean, default: true },
 });
 const emit = defineEmits(["refresh-attachments"]);
 const { t } = useI18n();
@@ -745,6 +749,65 @@ watch(
     void loadComments();
   },
   { immediate: true },
+);
+const commentSection = ref(null);
+let appliedNavigation = "";
+watch(
+  () => [
+    props.open,
+    props.wsId,
+    props.requirementId,
+    props.navigationToken,
+    props.navigationReady,
+    props.initialFeedbackTab,
+    props.inviteFiller,
+    props.showSatisfaction,
+    props.showUrgeRecords,
+    commentSubmitting.value,
+    replySubmitting.value,
+    commentSaving.value,
+  ],
+  async () => {
+    if (!props.open) {
+      appliedNavigation = "";
+      return;
+    }
+    if (
+      !props.navigationToken ||
+      !props.navigationReady ||
+      commentSubmitting.value ||
+      replySubmitting.value ||
+      commentSaving.value
+    )
+      return;
+    const key = `${props.wsId}:${props.requirementId}:${props.navigationToken}:${props.initialFeedbackTab}`;
+    if (key === appliedNavigation) return;
+    appliedNavigation = key;
+    const target = props.initialFeedbackTab;
+    feedbackTab.value =
+      props.inviteFiller &&
+      (target === "public" ||
+        target === "internal" ||
+        (target === "satisfaction" && props.showSatisfaction) ||
+        (target === "urge" && props.showUrgeRecords))
+        ? target
+        : "internal";
+    if (!target) return;
+    await nextTick();
+    if (!props.open || appliedNavigation !== key) return;
+    const section = commentSection.value;
+    const container = section?.closest(".detail-left");
+    if (!container) return;
+    // Scroll only the detail pane; never move the notification list or focus an input.
+    container.scrollTo({
+      top:
+        container.scrollTop +
+        section.getBoundingClientRect().top -
+        container.getBoundingClientRect().top,
+      behavior: "smooth",
+    });
+  },
+  { immediate: true, flush: "post" },
 );
 onBeforeUnmount(() => {
   commentRequestSequence += 1;

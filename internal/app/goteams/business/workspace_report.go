@@ -89,13 +89,14 @@ type ReportFilters struct {
 
 // ReportRow 保存汇总分组。JSON 标签用于数据库快照格式。
 type ReportRow struct {
-	Key        string         `json:"key"`
-	Dimension  string         `json:"dimension"`
-	Name       string         `json:"name"`
-	Count      int            `json:"count"`
-	Hundredths *int64         `json:"hundredths"`
-	Assignees  []string       `json:"assignees,omitempty"`
-	Values     []ReportOption `json:"values,omitempty"`
+	Key                  string         `json:"key"`
+	Dimension            string         `json:"dimension"`
+	Name                 string         `json:"name"`
+	Count                int            `json:"count"`
+	Hundredths           *int64         `json:"hundredths"`
+	Assignees            []string       `json:"assignees,omitempty"`
+	Values               []ReportOption `json:"values,omitempty"`
+	CurrentAssigneeCount int            `json:"current_assignee_count,omitempty"`
 }
 
 // ReportRecord 保存可见的报表记录和汇总。
@@ -109,27 +110,28 @@ type ReportRecord struct {
 
 // ReportItem 保存工作项的必要快照字段。JSON 标签用于数据库快照格式。
 type ReportItem struct {
-	StatusEventId     int64    `json:"status_event_id,omitempty"`
-	StatusChangedAt   int64    `json:"status_changed_at,omitempty"`
-	CountedHundredths *int64   `json:"-"`
-	CountedAssignees  []string `json:"-"`
-	Id                int      `json:"id"`
-	Type              string   `json:"type,omitempty"`
-	Title             string   `json:"title"`
-	Status            string   `json:"status"`
-	StatusId          int      `json:"status_id"`
-	Template          string   `json:"template"`
-	Iteration         string   `json:"iteration"`
-	Category          string   `json:"category"`
-	Priority          string   `json:"priority"`
-	PriorityId        int      `json:"priority_id"`
-	Severity          string   `json:"severity"`
-	Estimated         float64  `json:"estimated"`
-	Assignees         string   `json:"assignees"`
-	AssigneeIds       []int    `json:"assignee_ids"`
-	ResponsibleNames  []string `json:"responsible_names"`
-	CategoryId        int      `json:"-"`
-	CreatedAt         int64    `json:"created_at"`
+	StatusEventId        int64    `json:"status_event_id,omitempty"`
+	StatusChangedAt      int64    `json:"status_changed_at,omitempty"`
+	CountedHundredths    *int64   `json:"-"`
+	CountedAssignees     []string `json:"-"`
+	Id                   int      `json:"id"`
+	Type                 string   `json:"type,omitempty"`
+	Title                string   `json:"title"`
+	Status               string   `json:"status"`
+	StatusId             int      `json:"status_id"`
+	Template             string   `json:"template"`
+	Iteration            string   `json:"iteration"`
+	Category             string   `json:"category"`
+	Priority             string   `json:"priority"`
+	PriorityId           int      `json:"priority_id"`
+	Severity             string   `json:"severity"`
+	Estimated            float64  `json:"estimated"`
+	Assignees            string   `json:"assignees"`
+	AssigneeIds          []int    `json:"assignee_ids"`
+	AssigneesFromCurrent bool     `json:"assignees_from_current,omitempty"`
+	ResponsibleNames     []string `json:"responsible_names"`
+	CategoryId           int      `json:"-"`
+	CreatedAt            int64    `json:"created_at"`
 }
 
 // ReportOptions 保存当前报表可用的状态、角色和分页成员选项。
@@ -380,7 +382,7 @@ const reportSourceFields = `r.id, r.title, event.status_name, event.status_id,
 	COALESCE(r.template_name,''), COALESCE(v.name,''), COALESCE(c.name,''),
 	COALESCE(p.name,''), COALESCE(sev.name,''), COALESCE(r.work_hours,0),
 	COALESCE(array_to_string(ARRAY(SELECT jsonb_array_elements_text(
-		COALESCE(event.snapshot->'assignee_names','[]'::jsonb))), ', '), ''),
+		COALESCE(NULLIF(event.snapshot->'assignee_names','null'::jsonb),'[]'::jsonb))), ', '), ''),
 	r.created_at, COALESCE(r.priority,0), COALESCE(r.severity_id,0),
 	event.id, event.created_at,
 	COALESCE(assigned.id, CASE WHEN jsonb_typeof(event.snapshot->'assignee_ids')='array' THEN 0 ELSE -1 END),
@@ -418,10 +420,27 @@ const reportAssigneeJoin = `
 	LEFT JOIN LATERAL (
 		SELECT DISTINCT ON (handler.id) handler.id,
 			COALESCE(event.snapshot->'assignee_names'->>((handler.ordinality-1)::int), '') AS name
-		FROM unnest(ARRAY(SELECT jsonb_array_elements_text(COALESCE(event.snapshot->'assignee_ids','[]'::jsonb))::int))
+		FROM unnest(ARRAY(SELECT jsonb_array_elements_text(COALESCE(NULLIF(event.snapshot->'assignee_ids','null'::jsonb),'[]'::jsonb))::int))
 			WITH ORDINALITY AS handler(id, ordinality)
 		ORDER BY handler.id, handler.ordinality
 	) assigned ON true`
+
+// 仅工时报表补充缺失的历史归属；明确的空数组表示当时未分配，不能覆盖。
+const reportCurrentAssigneeJoin = `
+	CROSS JOIN LATERAL (
+		SELECT jsonb_typeof(event.snapshot->'assignee_ids') IS DISTINCT FROM 'array'
+			AND COALESCE(cardinality(r.assignee_ids),0)>0 AS from_current
+	) origin
+	CROSS JOIN LATERAL (
+		SELECT CASE WHEN origin.from_current THEN
+			COALESCE(NULLIF(event.snapshot,'null'::jsonb),'{}'::jsonb) || jsonb_build_object(
+				'assignee_ids', to_jsonb(r.assignee_ids),
+				'assignee_names', (SELECT jsonb_agg(COALESCE(NULLIF(u.name,''), NULLIF(ru.name,''), '#' || a.id::text) ORDER BY a.ord)
+					FROM unnest(r.assignee_ids) WITH ORDINALITY a(id,ord)
+					LEFT JOIN ` + define.TableUsers + ` u ON u.admin_id=r.admin_id AND u.id=a.id
+					LEFT JOIN ` + define.TableRemovedUsers + ` ru ON ru.admin_id=r.admin_id AND ru.user_id=a.id))
+		ELSE event.snapshot END AS snapshot
+	) people`
 
 func collectReport(ctx context.Context, db reportQueryer, scope ReportScope, input reportInput, dataCondition string, dataArgs []any) ([]ReportRow, []*reportGroupedItem, error) {
 	types := scope.WorkItemTypes()
@@ -430,6 +449,12 @@ func collectReport(ctx context.Context, db reportQueryer, scope ReportScope, inp
 	}
 	peopleJoin := reportAssigneeJoin
 	fields := reportSourceFields
+	if scope.Type == ReportWorkHours {
+		fields = strings.ReplaceAll(fields, "event.snapshot", "people.snapshot") + `, origin.from_current`
+		peopleJoin = reportCurrentAssigneeJoin + strings.ReplaceAll(peopleJoin, "event.snapshot", "people.snapshot")
+	} else {
+		fields += `, false`
+	}
 	if scope.Type == ReportDefects {
 		// 数量报表的人员条件作用于事件中的责任人，避免处理人展开重复计数。
 		fields = strings.Replace(fields, "jsonb_typeof(event.snapshot->'assignee_ids')", "jsonb_typeof(event.snapshot->'responsible_ids')", 1)
@@ -461,7 +486,7 @@ func collectReport(ctx context.Context, db reportQueryer, scope ReportScope, inp
 		var name string
 		var responsibleIdsJSON, responsibleNamesJSON, assigneeIdsJSON []byte
 		var hours int64
-		if err = rows.Scan(&item.Id, &item.Title, &item.Status, &item.StatusId, &item.Template, &item.Iteration, &item.Category, &item.Priority, &item.Severity, &item.Estimated, &item.Assignees, &item.CreatedAt, &item.PriorityId, &severity, &item.StatusEventId, &item.StatusChangedAt, &person, &name, &hours, &responsibleIdsJSON, &responsibleNamesJSON, &item.Type, &item.CategoryId, &assigneeIdsJSON); err != nil {
+		if err = rows.Scan(&item.Id, &item.Title, &item.Status, &item.StatusId, &item.Template, &item.Iteration, &item.Category, &item.Priority, &item.Severity, &item.Estimated, &item.Assignees, &item.CreatedAt, &item.PriorityId, &severity, &item.StatusEventId, &item.StatusChangedAt, &person, &name, &hours, &responsibleIdsJSON, &responsibleNamesJSON, &item.Type, &item.CategoryId, &assigneeIdsJSON, &item.AssigneesFromCurrent); err != nil {
 			return nil, nil, err
 		}
 		if current == nil || current.item.Id != item.Id {
@@ -481,6 +506,9 @@ func collectReport(ctx context.Context, db reportQueryer, scope ReportScope, inp
 			contributionIndex = map[string]int{}
 		}
 		credit := ReportRow{Key: item.Type + ":" + strconv.Itoa(person), Dimension: item.Type, Name: name, Count: 1}
+		if item.AssigneesFromCurrent {
+			credit.CurrentAssigneeCount = 1
+		}
 		if scope.Type == ReportDefects {
 			credit = defectReportContribution(input.filters.Dimensions, item, person, name, severity)
 		}
@@ -506,6 +534,7 @@ func collectReport(ctx context.Context, db reportQueryer, scope ReportScope, inp
 				groups[contribution.Key] = group
 			}
 			group.Count++
+			group.CurrentAssigneeCount += contribution.CurrentAssigneeCount
 			if contribution.Hundredths != nil {
 				if group.Hundredths == nil {
 					group.Hundredths = new(int64)

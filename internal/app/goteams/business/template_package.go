@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -204,7 +205,7 @@ type TemplateSource struct {
 // maps are fresh copies, so a caller may rewrite intermediate structures (parent_id
 // remapping) without touching the cached package.
 func (s *TemplateSource) Rows(key string) ([]msql.Params, error) {
-	if _, ok := templateTableByName(key); !ok {
+	if !isTemplateSource(key) {
 		return nil, fmt.Errorf(`%w: unknown source %q`, ErrTemplatePackageMissing, key)
 	}
 	rows, ok := s.pkg.sources[s.wsID][key]
@@ -534,30 +535,40 @@ func decodeTemplateAssetIndex(raw []byte) (map[string]templateAssetIndexRow, err
 	return index, nil
 }
 
-// decodeTemplateSources parses every data/<workspace_id>/<key>.json file. Each project
-// directory must carry exactly the known sources: a missing file would silently copy an empty
-// project, an unknown one means the package was not produced by this format.
+// decodeTemplateSources 校验每个工作空间的数据源。旧包可以整组省略工单设置。
 func decodeTemplateSources(raw map[int]map[string][]byte) (map[int]map[string][]msql.Params, error) {
 	sources := make(map[int]map[string][]msql.Params, len(raw))
+	hasServiceSettings := false
 	for wsID, files := range raw {
-		for key := range files {
-			if _, ok := templateTableByName(key); !ok {
+		decoded := make(map[string][]msql.Params, len(files)+len(templateServiceSources))
+		for key, data := range files {
+			if !isTemplateSource(key) {
 				return nil, fmt.Errorf(`%w: unknown source %q under data/%d`, ErrTemplatePackageMissing, key, wsID)
 			}
-		}
-		decoded := make(map[string][]msql.Params, len(templateTables))
-		for _, table := range templateTables {
-			data, ok := files[table.Name]
-			if !ok {
-				return nil, fmt.Errorf(`%w: source %q missing for workspace %d`, ErrTemplatePackageMissing, table.Name, wsID)
-			}
+			hasServiceSettings = hasServiceSettings || slices.Contains(templateServiceSources, key)
 			var rows []msql.Params
 			if err := json.Unmarshal(data, &rows); err != nil {
-				return nil, fmt.Errorf(`%w: data/%d/%s.json is not valid JSON: %v`, ErrTemplatePackageMissing, wsID, table.Name, err)
+				return nil, fmt.Errorf(`%w: data/%d/%s.json is not valid JSON: %v`, ErrTemplatePackageMissing, wsID, key, err)
 			}
-			decoded[table.Name] = rows
+			decoded[key] = rows
+		}
+		for _, table := range templateTables {
+			if _, ok := decoded[table.Name]; !ok {
+				return nil, fmt.Errorf(`%w: source %q missing for workspace %d`, ErrTemplatePackageMissing, table.Name, wsID)
+			}
 		}
 		sources[wsID] = decoded
+	}
+	for wsID, decoded := range sources {
+		for _, key := range templateServiceSources {
+			if _, ok := decoded[key]; ok {
+				continue
+			}
+			if hasServiceSettings {
+				return nil, fmt.Errorf(`%w: source %q missing for workspace %d`, ErrTemplatePackageMissing, key, wsID)
+			}
+			decoded[key] = nil
+		}
 	}
 	return sources, nil
 }

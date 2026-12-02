@@ -173,6 +173,8 @@
       :requirement-id="detailRequirementId"
       :mode="previewMode"
       :initial-tab="detailInitialTab"
+      :initial-feedback-tab="detailFeedbackTab"
+      :navigation-token="detailNavigationToken"
       :navigation-items="notificationNavigationItems"
       @close="closeDetail"
       @navigate="handleDetailNavigate"
@@ -182,6 +184,7 @@
 </template>
 
 <script setup>
+import { notificationTarget } from "@/utils/notificationTarget";
 import { slaDuration } from "@/utils/sla";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
@@ -242,6 +245,7 @@ const categoryOptions = computed(() => [
   { label: $t("notification_workItemChanges"), value: "work_item_changes" },
   { label: $t("notification_urges"), value: "urges" },
   { label: $t("notification_comments"), value: "comments" },
+  { label: $t("notification_satisfaction"), value: "satisfaction" },
   { label: $t("notification_warnings"), value: "warnings" },
   { label: $t("notification_sla"), value: "sla" },
   { label: $t("notification_workspaceAccess"), value: "workspace_access" },
@@ -255,6 +259,8 @@ let loadVersion = 0;
 const detailItem = ref(null);
 const detailRequirementId = ref(null);
 const detailInitialTab = ref("");
+const detailFeedbackTab = ref("");
+const detailNavigationToken = ref(0);
 const notificationNavigationItems = computed(() =>
   normalizeWorkItemNavigationItems(
     items.value.map((item) => ({
@@ -286,16 +292,23 @@ function slaAvatar(item) {
     ? item.workspace_icon || systemLogo
     : item.actor_avatar || "";
 }
+function isInviteSubmitterNotification(item) {
+  return [
+    "issue_invite_urged",
+    "issue_invite_commented",
+    "satisfaction_submitted",
+  ].includes(item.event_type);
+}
 function actorDisplayName(item) {
   if (isSlaNotification(item)) return "GoTeams";
-  // 催单来自外部提交人，没有站内账号，固定以「邀填人」身份展示。
-  if (item.event_type === "issue_invite_urged")
+  // Public submitters have no internal user account.
+  if (isInviteSubmitterNotification(item))
     return $t("notification_issueInviteActor");
   return item.actor_name || $t("notification_unknownActor");
 }
 function actorAvatarText(item) {
   if (isSlaNotification(item)) return "";
-  if (item.event_type === "issue_invite_urged")
+  if (isInviteSubmitterNotification(item))
     return getInitial(actorDisplayName(item));
   return initials(item.actor_name);
 }
@@ -340,6 +353,10 @@ function displayContent(item) {
     return $t("notification_assigneeCommented", { actor, itemType });
   if (item.event_type === "issue_invite_urged")
     return $t("notification_issueInviteUrged");
+  if (item.event_type === "issue_invite_commented")
+    return $t("notification_issueInviteCommented");
+  if (item.event_type === "satisfaction_submitted")
+    return $t("notification_satisfactionSubmitted");
   if (item.event_type === "work_item_sla") {
     let content = {};
     try {
@@ -540,12 +557,19 @@ function openItem(item) {
     return;
   }
   if (!item.workspace_id || !item.requirement_id) return;
+  const targetTabs = notificationTarget(item.event_type);
   if (previewMode.value === "window") {
     const token = saveWorkItemNavigationContext(
       notificationNavigationItems.value,
     );
-    const query = token ? { navContext: token } : {};
-    if (item.event_type === "work_item_sla") query.detailTab = "sla";
+    const query = {
+      ...(token ? { navContext: token } : {}),
+      notification: "1",
+      detailTab: targetTabs.detailTab,
+      ...(targetTabs.feedbackTab
+        ? { feedbackTab: targetTabs.feedbackTab }
+        : {}),
+    };
     const target = router.resolve({
       name: "WorkItemDetail",
       params: { wsId: item.workspace_id, id: item.requirement_id },
@@ -554,12 +578,9 @@ function openItem(item) {
     window.open(target.href, "_blank", "noopener,noreferrer");
     return;
   }
-  detailInitialTab.value =
-    item.event_type === "work_item_sla"
-      ? "sla"
-      : item.event_type === "sla_overdue" || item.event_type === "sla_warning"
-        ? "aging"
-        : "";
+  detailInitialTab.value = targetTabs.detailTab;
+  detailFeedbackTab.value = targetTabs.feedbackTab;
+  detailNavigationToken.value += 1;
   detailItem.value = item;
   detailRequirementId.value = item.requirement_id;
 }
@@ -568,6 +589,7 @@ function closeDetail() {
   detailItem.value = null;
   detailRequirementId.value = null;
   detailInitialTab.value = "";
+  detailFeedbackTab.value = "";
 }
 
 function handleDetailNavigate(id, workspaceId) {
@@ -576,7 +598,10 @@ function handleDetailNavigate(id, workspaceId) {
       Number(item.requirement_id) === Number(id) &&
       Number(item.workspace_id) === Number(workspaceId),
   );
-  if (target) detailItem.value = target;
+  detailItem.value = target || { workspace_id: workspaceId };
+  detailInitialTab.value = "desc";
+  detailFeedbackTab.value = "";
+  detailNavigationToken.value += 1;
   detailRequirementId.value = id;
 }
 

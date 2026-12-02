@@ -76,7 +76,6 @@ func init() {
 
 	// Step 3: Ping + 404/405.
 	Route[http.MethodGet][`/api/ping`] = controller.Ping
-	Route[http.MethodGet][`/api/site/region`] = controller.SiteRegion
 	Route[lib_web.NoMethod][`/`] = controller.NoMethod
 	Route[lib_web.NoRoute][`/`] = controller.NoRoute
 

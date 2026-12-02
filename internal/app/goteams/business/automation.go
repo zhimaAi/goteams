@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -839,6 +840,13 @@ func automationAssigneeIDs(value any) []int {
 	return result
 }
 
+func automationSnapshotAssigneeIDs(snapshot *AutomationWorkItemSnapshot) []int {
+	if len(snapshot.AssigneeIDs) > 0 {
+		return snapshot.AssigneeIDs
+	}
+	return automationAssigneeIDs(snapshot.Fields["assignee"])
+}
+
 // EnqueueAutomationEvent matches rules after a user business commit; failures are only returned to the caller for logging.
 func EnqueueAutomationEvent(event AutomationEvent) error {
 	if event.Source == define.SourceAutomation {
@@ -1123,6 +1131,9 @@ func automationTriggerMatches(trigger AutomationTrigger, event AutomationEvent) 
 		if event.Operation != "update" || event.Before == nil || event.After == nil {
 			return false
 		}
+		if trigger.Object == define.TypeKeyRequirement && trigger.FieldKey == "assignee" && trigger.FieldChange == "any" {
+			return !slices.Equal(automationSnapshotAssigneeIDs(event.Before), automationSnapshotAssigneeIDs(event.After))
+		}
 		return matchAutomationFieldChange(trigger.FieldChange, rawJSONValue(trigger.FieldValue), event.Before.Fields[trigger.FieldKey], event.After.Fields[trigger.FieldKey])
 	default:
 		return false
@@ -1275,6 +1286,12 @@ func validateAutomationReferences(adminID, workspaceID, creatorID int, config *A
 		for _, branch := range branches {
 			for _, module := range branch.Modules {
 				for _, condition := range module.Conditions {
+					if condition.FieldKey == "parent_id" {
+						if config.Trigger.Object != define.TypeKeyRequirement || !oneOf(condition.Operator, "empty", "not_empty") || condition.SkipWhenEmpty {
+							return ErrAutomationConfigInvalid
+						}
+						continue
+					}
 					field, ok := triggerMap[condition.FieldKey]
 					if !ok || !automationOperatorAllowed(field.Type, condition.Operator) {
 						return ErrAutomationConfigInvalid
@@ -1356,18 +1373,27 @@ func validateAutomationActionReferences(adminID, workspaceID, creatorID int, tri
 				}
 			}
 		}
-	case "add_comment", "create_requirement":
+	case "add_comment":
+		return validateTemplateVariables(action.Template, variables)
+	case "create_requirement", "create_child_requirement":
+		if action.Type == "create_child_requirement" {
+			if triggerType != define.TypeKeyRequirement {
+				return ErrAutomationConfigInvalid
+			}
+			if action.ChildMode == "copy" {
+				if !HasPermission(adminID, creatorID, cast.ToString(workspaceID), define.TypeKeyRequirement+":create") {
+					return ErrAutomationConfigInvalid
+				}
+				return nil
+			}
+		}
 		if err := validateTemplateVariables(action.Template, variables); err != nil {
 			return err
 		}
-		if action.Type == "create_requirement" {
-			if triggerType == define.TypeKeyDefect && action.Parent == "trigger" {
-				return ErrAutomationConfigInvalid
-			}
-			if err := validateAutomationCreateFields(adminID, workspaceID, action, variables); err != nil {
-				return err
-			}
+		if triggerType == define.TypeKeyDefect && action.Parent == "trigger" {
+			return ErrAutomationConfigInvalid
 		}
+		return validateAutomationCreateFields(adminID, workspaceID, action, variables)
 	case "copy_work_item":
 		if action.TargetWorkspaceID != workspaceID && action.Parent == "trigger" {
 			return ErrAutomationConfigInvalid
@@ -1405,7 +1431,7 @@ func validateAutomationCreateFields(adminID, workspaceID int, action AutomationA
 	checks := []struct {
 		key   string
 		field *AutomationCreateField
-	}{{"priority", action.Priority}, {"version", action.Version}, {"assignee", action.Assignee}}
+	}{{"version", action.Version}, {"assignee", action.Assignee}}
 	for _, item := range checks {
 		if item.field == nil || item.field.Source != "fixed" {
 			continue

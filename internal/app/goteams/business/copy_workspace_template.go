@@ -112,6 +112,7 @@ type TemplateConfigCopier struct {
 	now                int     // unix timestamp
 	tx                 *sql.Tx // shared transaction handle; every copy step must execute on it
 	src                *TemplateSource
+	issueWorkspace     bool
 	issueEnabled       bool   // whether the destination must initialize the issue-invitation application
 	uploaderName       string // cached operator display name recorded on copied file ledger rows
 	copiedStorageDelta int64  // total bytes of ledger rows inserted by this copy, applied to the tenant storage usage cache after commit
@@ -128,6 +129,7 @@ type templateIDMappings struct {
 	planningGroups map[int]int // old planning_groups.id -> new planning_groups.id
 	customFields   map[int]int // old workspace_custom_fields.id -> new workspace_custom_fields.id
 	roles          map[int]int // old roles.id -> new roles.id (member role included, admin role excluded)
+	issueTemplates map[int]int // 源邀填模板 ID 到新模板 ID
 }
 
 // CopyTemplateFromWorkspace is the entry point called after creating a workspace with a template.
@@ -158,6 +160,7 @@ func CopyTemplateFromWorkspace(params define.CopyWorkspaceTemplateModel) error {
 			planningGroups: make(map[int]int),
 			customFields:   make(map[int]int),
 			roles:          make(map[int]int),
+			issueTemplates: make(map[int]int),
 		},
 	}
 	tx, err := msql.Begin(define.Postgres)
@@ -191,15 +194,16 @@ func CopyTemplateFromWorkspace(params define.CopyWorkspaceTemplateModel) error {
 // the caller, so the delete-first copy steps can never touch a project belonging to
 // another tenant or a workspace that does not exist.
 func (c *TemplateConfigCopier) verifyTargetWorkspace() error {
-	rows, err := msql.RawValues(define.Postgres, `SELECT id FROM `+define.TableWorkspaces+`
-		WHERE admin_id = $1 AND id = $2`, c.tx, c.adminId, c.newWsId)
+	query := `SELECT workspace_type FROM ` + define.TableWorkspaces + ` WHERE admin_id = $1 AND id = $2`
+	rows, err := msql.RawValues(define.Postgres, query, c.tx, c.adminId, c.newWsId)
 	if err != nil {
-		logs.Error("find target workspace err:%s", err.Error())
+		logs.Error("find target workspace sql:%s err:%s", query, err.Error())
 		return err
 	}
 	if len(rows) == 0 {
 		return ErrWorkspaceTemplateInvalid
 	}
+	c.issueWorkspace = rows[0][`workspace_type`] == define.WorkspaceTypeIssue
 	return nil
 }
 
@@ -257,6 +261,7 @@ func (c *TemplateConfigCopier) run(tx *sql.Tx) error {
 		{`workspace_field_configs`, c.copyFieldConfigs},
 		{`workspace_custom_fields`, c.copyCustomFields},
 		{`status_transition_settings`, c.copyStatusTransitionSettings},
+		{`workspace_status_actions`, c.copyStatusActions},
 		{`workspace_work_item_attributes`, c.copyWorkItemAttributes},
 		{`workspace_applications`, c.copyApplications},
 		// Navigation entries are application keys, so this runs after the applications copy.
@@ -267,6 +272,7 @@ func (c *TemplateConfigCopier) run(tx *sql.Tx) error {
 		// is stored as an option id, so the remap needs every option mapping already built.
 		{`workspace_work_item_templates`, c.copyWorkItemTemplates},
 		{`workspace_issue_item_templates`, c.copyIssueInviteTemplates},
+		{`workspace_issue_satisfaction_configs`, c.copySatisfactionConfig},
 		// Views run after categories and versions so copied view filters can remap those ids.
 		{`workspace_views`, c.copyViews},
 		// Automation rules carry status/priority/iteration row ids, so they copy after those
@@ -274,6 +280,7 @@ func (c *TemplateConfigCopier) run(tx *sql.Tx) error {
 		{`automation_rules`, c.copyAutomationRules},
 		{`roles`, c.copyRoles},
 		{`field_edit_roles`, c.copyFieldEditRoles},
+		{`workspace_sla_settings`, c.copySLASettings},
 		// Dashboards run after roles: a role-visible board's dashboard_visibility_roles rows
 		// are remapped through the role id map the roles step just built.
 		{`dashboards`, c.copyDashboards},
@@ -934,14 +941,36 @@ func (c *TemplateConfigCopier) remapCopiedOptionRef(fieldKey string, value json.
 // package; only the custom field ids inside fields_json need remapping, which the pool-template
 // remap already does.
 func (c *TemplateConfigCopier) copyIssueInviteTemplates() error {
+	var selectedTemplateIDs []int
 	if !c.issueEnabled {
-		return nil
+		// 应用关闭时仍保留满意度指定的模板，恢复开启后继续使用原规则。
+		row, err := c.issueSettingsRow(SrcSatisfactionConfigs)
+		if err != nil || row == nil {
+			return err
+		}
+		selectedTemplateIDs, err = parseTemplateSatisfactionIDs(row, `auto_template_ids`)
+		if err != nil || len(selectedTemplateIDs) == 0 {
+			return err
+		}
 	}
 	rows, err := c.sourceRows(SrcIssueItemTemplates)
 	if err != nil {
 		return err
 	}
 	for _, row := range rows {
+		var sourceTemplateID int
+		if rawID, exists := row[`template_id`]; exists {
+			sourceTemplateID, err = strconv.Atoi(rawID)
+			if err != nil || sourceTemplateID <= 0 {
+				return fmt.Errorf("invalid source invitation template id %q", rawID)
+			}
+			if _, exists := c.mappings.issueTemplates[sourceTemplateID]; exists {
+				return fmt.Errorf("duplicate source invitation template id %d", sourceTemplateID)
+			}
+		}
+		if !c.issueEnabled && !slices.Contains(selectedTemplateIDs, sourceTemplateID) {
+			continue
+		}
 		themeImage, err := c.copyCopiedThemeImage(row[`theme_image`])
 		if err != nil {
 			return err
@@ -963,7 +992,7 @@ func (c *TemplateConfigCopier) copyIssueInviteTemplates() error {
 		if raw, exists := row[`guide_enabled`]; exists && cast.ToInt(raw) == 0 {
 			guideEnabled = 0
 		}
-		if _, err = insertIssueInviteTemplateTx(issueInviteTemplateInsertModel{
+		newTemplateID, err := insertIssueInviteTemplateTx(issueInviteTemplateInsertModel{
 			Tx: c.tx, AdminID: c.adminId, WorkspaceID: c.newWsId,
 			TypeKey: row[`type_key`], Name: row[`name`], DescriptionMode: row[`description_mode`],
 			FieldsJSON: fieldsJSON, ThemeImage: themeImage,
@@ -972,8 +1001,12 @@ func (c *TemplateConfigCopier) copyIssueInviteTemplates() error {
 			Enabled:      cast.ToInt(row[`enabled`]), SortOrder: cast.ToInt(row[`sort_order`]),
 			RecallEnabled: recallEnabled, RecallStatusID: recallStatusID,
 			OperatorID: c.userId, Now: int64(c.now),
-		}); err != nil {
+		})
+		if err != nil {
 			return err
+		}
+		if sourceTemplateID > 0 {
+			c.mappings.issueTemplates[sourceTemplateID] = newTemplateID
 		}
 	}
 	return nil
@@ -1747,15 +1780,15 @@ func remapStatusTransitionForm(form StatusTransitionFormModel, statuses, customF
 	return form
 }
 
-// copyFieldEditRoles 在角色映射完成后复制字段授权，避免跨空间使用旧角色 ID。
-func (c *TemplateConfigCopier) copyFieldEditRoles() error {
+// templateRolesIncludingAdmin 补齐目标空间预置的管理员角色，保留预置角色自身的权限。
+func (c *TemplateConfigCopier) templateRolesIncludingAdmin() (map[int]int, error) {
 	roleMap := make(map[int]int, len(c.mappings.roles))
 	for oldId, newId := range c.mappings.roles {
 		roleMap[oldId] = newId
 	}
 	sourceRoles, err := c.sourceRows(SrcRoles)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, role := range sourceRoles {
 		if role["is_system"] != "1" || role["name"] != lib_i18n.WrapKey("perm_role_project_admin") {
@@ -1765,14 +1798,22 @@ func (c *TemplateConfigCopier) copyFieldEditRoles() error {
 		rows, err := msql.RawValues(define.Postgres, query, c.tx, c.adminId, c.newWsId, role["name"])
 		if err != nil {
 			logs.Error("sql:%s err:%s", query, err.Error())
-			return err
+			return nil, err
 		}
 		if len(rows) != 1 {
-			return ErrFieldEditPolicyInvalid
+			return nil, ErrFieldEditPolicyInvalid
 		}
 		roleMap[cast.ToInt(role["id"])] = cast.ToInt(rows[0]["id"])
 	}
+	return roleMap, nil
+}
 
+// copyFieldEditRoles 在角色映射完成后复制字段授权，避免跨空间使用旧角色 ID。
+func (c *TemplateConfigCopier) copyFieldEditRoles() error {
+	roleMap, err := c.templateRolesIncludingAdmin()
+	if err != nil {
+		return err
+	}
 	for _, kind := range []string{"builtin", "custom"} {
 		source, table, column := SrcWorkspaceFieldConfigs, define.TableWorkItemFieldConfigs, "field_key"
 		if kind == "custom" {

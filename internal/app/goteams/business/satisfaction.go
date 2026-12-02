@@ -608,6 +608,12 @@ func SubmitSatisfaction(m SatisfactionSubmitModel) (SatisfactionResultModel, err
 	if e != nil {
 		return old, e
 	}
+	if e = createIssueFeedbackNotificationsTx(tx, notificationEvent{
+		AdminID: access.AdminId, WorkspaceID: access.WorkspaceId, ItemID: access.RequirementId,
+		EventType: define.NotificationEventSatisfactionSubmitted,
+	}); e != nil {
+		return old, e
+	}
 	if e = tx.Commit(); e != nil {
 		return old, e
 	}

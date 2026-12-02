@@ -957,6 +957,18 @@ export function useWorkItemBoard(options = {}) {
                 value: `completed_on_time:${stage.id}`,
                 label: t("issue_filter_stage_on_time", { stage: stage.name }),
               },
+              {
+                value: `running_on_time:${stage.id}`,
+                label: t("issue_filter_stage_running_on_time", {
+                  stage: stage.name,
+                }),
+              },
+              {
+                value: `running_overdue:${stage.id}`,
+                label: t("issue_filter_stage_running_overdue", {
+                  stage: stage.name,
+                }),
+              },
             ]),
           ],
         },

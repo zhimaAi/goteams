@@ -768,17 +768,27 @@ func isRequirementCategoryNameConflict(err error) bool {
 }
 
 func requirementParentCategoryTx(tx *sql.Tx, adminId, workspaceId, parentId int) (int, error) {
-	query := `SELECT category_id FROM ` + define.TableRequirements + `
+	categoryId, _, err := requirementParentCategoryAndPriorityTx(tx, adminId, workspaceId, parentId)
+	return categoryId, err
+}
+
+func requirementParentCategoryAndPriorityTx(tx *sql.Tx, adminId, workspaceId, parentId int) (int, int, error) {
+	query := `SELECT category_id, COALESCE(priority, 0) AS priority FROM ` + define.TableRequirements + `
 		WHERE admin_id = $1 AND workspace_id = $2 AND id = $3 AND type = $4 AND deleted_at = 0`
 	rows, err := msql.RawValues(define.Postgres, query, tx, adminId, workspaceId, parentId, define.TypeKeyRequirement)
 	if err != nil {
 		logs.Error("sql:%s, err:%s", query, err.Error())
-		return 0, err
+		return 0, 0, err
 	}
 	if len(rows) == 0 {
-		return 0, ErrRequirementRelationInvalid
+		return 0, 0, ErrRequirementRelationInvalid
 	}
-	return strconv.Atoi(rows[0]["category_id"])
+	categoryId, err := strconv.Atoi(rows[0]["category_id"])
+	if err != nil {
+		return 0, 0, err
+	}
+	priorityId, err := strconv.Atoi(rows[0]["priority"])
+	return categoryId, priorityId, err
 }
 
 func resolveCreateRequirementCategoryID(tx *sql.Tx, adminId, workspaceId int, itemType string, parentId, requestedCategoryId int) (int, error) {

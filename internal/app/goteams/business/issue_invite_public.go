@@ -1283,6 +1283,12 @@ func CreatePublicIssueComment(inviteKey, openID string, requirementID int, conte
 		logs.Error("update public issue comment count failed, err:%s", err.Error())
 		return 0, err
 	}
+	if err = createIssueFeedbackNotificationsTx(tx, notificationEvent{
+		AdminID: scope.AdminID, WorkspaceID: scope.WorkspaceID, ItemID: requirementID,
+		EventType: define.NotificationEventIssueInviteCommented,
+	}); err != nil {
+		return 0, err
+	}
 	if err = tx.Commit(); err != nil {
 		logs.Error("commit public issue comment failed, err:%s", err.Error())
 		return 0, err

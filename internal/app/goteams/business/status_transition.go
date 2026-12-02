@@ -600,7 +600,7 @@ func applyRequirementStatusTransition(tx *sql.Tx, model TransitionWorkItemStatus
 		}
 		customFields = statusTransitionCustomValues(configured, model.CustomFields)
 	}
-	return updateRequirement(tx, model.AdminId, model.WorkspaceId, cast.ToString(model.WorkItemId), updates, customFields, model.UserId, nil, define.SourceUser, ``)
+	return updateRequirement(tx, model.AdminId, model.WorkspaceId, cast.ToString(model.WorkItemId), updates, customFields, model.UserId, nil, define.SourceUser, ``, false)
 }
 
 func statusTransitionCustomValues(configured map[string]StatusTransitionFieldModel, values CustomFieldValues) CustomFieldValues {
